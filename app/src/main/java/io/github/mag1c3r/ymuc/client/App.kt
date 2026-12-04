@@ -1,0 +1,100 @@
+package io.github.mag1c3r.ymuc.client
+
+import android.app.Application
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import io.github.mag1c3r.ymuc.client.data.Api
+import io.github.mag1c3r.ymuc.client.data.Auth
+import io.github.mag1c3r.ymuc.client.data.Downloads
+import io.github.mag1c3r.ymuc.client.data.Track
+import io.github.mag1c3r.ymuc.client.mod.Restore
+import io.github.mag1c3r.ymuc.client.player.PlayerController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+@OptIn(UnstableApi::class)
+class App : Application() {
+    lateinit var auth: Auth; private set
+    lateinit var quality: io.github.mag1c3r.ymuc.client.data.QualitySettings; private set
+    lateinit var api: Api; private set
+    lateinit var restore: Restore; private set
+    lateinit var downloads: Downloads; private set
+    lateinit var player: PlayerController; private set
+    lateinit var mediaCache: SimpleCache; private set
+    lateinit var cacheFactory: CacheDataSource.Factory; private set
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private val known = ConcurrentHashMap<String, Track>()
+    private val _likes = MutableStateFlow<Set<String>>(emptySet())
+    val likes: StateFlow<Set<String>> = _likes
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        auth = Auth(this)
+        quality = io.github.mag1c3r.ymuc.client.data.QualitySettings(this)
+        api = Api(auth)
+        restore = Restore(this)
+        downloads = Downloads(this, api, restore)
+        downloads.tracks.value.forEach(::remember)
+        // Recently played audio stays on the device (up to 1 GB) and plays without network.
+        mediaCache = SimpleCache(File(cacheDir, "media"), LeastRecentlyUsedCacheEvictor(1024L * 1024 * 1024), StandaloneDatabaseProvider(this))
+        cacheFactory = CacheDataSource.Factory().setCache(mediaCache)
+            .setUpstreamDataSourceFactory(OkHttpDataSource.Factory(api.http))
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        player = PlayerController(this, this)
+        refreshAccount()
+    }
+
+    fun remember(t: Track) { known[t.id] = t }
+    fun track(id: String): Track? = known[id]
+
+    fun refreshAccount() {
+        if (auth.token == null) return
+        scope.launch {
+            runCatching { auth.saveAccount(api.account()) }
+            loadLikes()
+        }
+    }
+
+    suspend fun loadLikes() {
+        val uid = auth.account.value?.uid ?: return
+        runCatching { api.likedIds(uid) }.onSuccess { _likes.value = it.toSet() }
+    }
+
+    fun setLiked(track: Track, liked: Boolean) {
+        val uid = auth.account.value?.uid ?: return
+        _likes.update { if (liked) it + track.id else it - track.id }
+        scope.launch {
+            runCatching { api.setLiked(uid, track.id, liked) }.onFailure { _likes.update { s -> if (liked) s - track.id else s + track.id } }
+        }
+    }
+
+    fun signOut() {
+        auth.signOut()
+        _likes.value = emptySet()
+    }
+
+    fun cacheSize(): Long = runCatching { mediaCache.cacheSpace }.getOrDefault(0) + restore.audioCacheSize()
+
+    fun clearCache() {
+        runCatching { mediaCache.keys.toList().forEach { mediaCache.removeResource(it) } }
+        restore.clearAudioCache()
+    }
+
+    companion object {
+        lateinit var instance: App; private set
+    }
+}

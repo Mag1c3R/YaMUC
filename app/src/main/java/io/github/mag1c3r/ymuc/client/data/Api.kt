@@ -1,0 +1,196 @@
+package io.github.mag1c3r.ymuc.client.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+class ApiException(message: String, val code: Int = 0) : IOException(message)
+
+/** Stream location of a track; preview = Yandex gave only 30 seconds (no Plus or not signed in). */
+data class StreamUrl(val url: String, val preview: Boolean)
+
+/**
+ * Yandex Music's API (api.music.yandex.net), the one its own apps use. Requests carry the
+ * user's own token when signed in; without it the catalogue is readable and audio is a preview.
+ */
+class Api(private val auth: Auth) {
+    val http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private fun request(path: String): Request.Builder = Request.Builder()
+        .url(if (path.startsWith("https://")) path else BASE + path)
+        .header("X-Yandex-Music-Client", CLIENT)
+        .header("Accept-Language", "ru")
+        .apply { auth.token?.let { header("Authorization", "OAuth $it") } }
+
+    private suspend fun call(req: Request): JSONObject = withContext(Dispatchers.IO) {
+        http.newCall(req).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            val json = try { JSONObject(text) } catch (e: Exception) { throw ApiException("Яндекс Музыка ответила не так (${r.code})", r.code) }
+            json.optJSONObject("error")?.let { throw ApiException(it.optString("message").ifEmpty { it.optString("name") }, r.code) }
+            if (json.has("error") && json.opt("error") is String) throw ApiException(json.optString("error_description", json.optString("error")), r.code)
+            if (!r.isSuccessful) throw ApiException("Ошибка ${r.code}", r.code)
+            json
+        }
+    }
+
+    suspend fun get(path: String): JSONObject = call(request(path).build())
+
+    suspend fun post(path: String, form: Map<String, String>): JSONObject =
+        call(request(path).post(FormBody.Builder().apply { form.forEach { (k, v) -> add(k, v) } }.build()).build())
+
+    // ---- Account ----------------------------------------------------------------------------
+    suspend fun account(): Account {
+        val r = get("account/status").getJSONObject("result")
+        val a = r.getJSONObject("account")
+        val uid = a.opt("uid")?.toString()?.takeIf { ID.matches(it) } ?: throw ApiException("Вход не выполнен")
+        return Account(uid, a.optString("login"), a.optString("displayName").ifEmpty { a.optString("fullName") },
+            r.optJSONObject("plus")?.optBoolean("hasPlus") == true)
+    }
+
+    // ---- Catalogue ----------------------------------------------------------------------------
+    suspend fun search(text: String): SearchResult {
+        val r = get("search?text=${enc(text)}&type=all&page=0&nocorrect=false").getJSONObject("result")
+        fun list(key: String) = r.optJSONObject(key)?.optJSONArray("results").objects()
+        return SearchResult(
+            tracks = list("tracks").mapNotNull { parseTrack(it) },
+            albums = list("albums").mapNotNull { parseAlbum(it) },
+            artists = list("artists").mapNotNull { parseArtist(it) },
+            playlists = list("playlists").mapNotNull { parsePlaylist(it) },
+        )
+    }
+
+    suspend fun album(id: String): Album {
+        val r = get("albums/$id/with-tracks").getJSONObject("result")
+        val base = parseAlbum(r) ?: throw ApiException("Альбом не найден")
+        val volumes = r.optJSONArray("volumes").arrays().map { vol -> vol.objects().mapNotNull { parseTrack(it) } }
+        return base.copy(volumes = volumes)
+    }
+
+    suspend fun artist(id: String): ArtistPage {
+        val r = get("artists/$id/brief-info").getJSONObject("result")
+        val artist = parseArtist(r.getJSONObject("artist")) ?: throw ApiException("Артист не найден")
+        return ArtistPage(artist, r.optJSONArray("popularTracks").objects().mapNotNull { parseTrack(it) },
+            r.optJSONArray("albums").objects().mapNotNull { parseAlbum(it) })
+    }
+
+    suspend fun artistTracks(id: String, page: Int = 0, size: Int = 50): List<Track> =
+        get("artists/$id/tracks?page=$page&page-size=$size").getJSONObject("result").optJSONArray("tracks").objects().mapNotNull { parseTrack(it) }
+
+    suspend fun tracks(ids: List<String>): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        val out = ArrayList<Track>()
+        for (chunk in ids.chunked(100)) {
+            val r = post("tracks", mapOf("track-ids" to chunk.joinToString(","), "with-positions" to "true"))
+            out += r.optJSONArray("result").objects().mapNotNull { parseTrack(it) }
+        }
+        val byId = out.associateBy { it.id }
+        return ids.mapNotNull { byId[it] }
+    }
+
+    suspend fun chart(): List<Track> =
+        get("landing3/chart").getJSONObject("result").optJSONObject("chart")?.optJSONArray("tracks").objects()
+            .mapNotNull { (it.optJSONObject("track") ?: it).let(::parseTrack) }
+
+    // ---- Library (signed in) ----------------------------------------------------------------
+    suspend fun likedIds(uid: String): List<String> =
+        get("users/$uid/likes/tracks").getJSONObject("result").optJSONObject("library")?.optJSONArray("tracks").objects()
+            .mapNotNull { it.opt("id")?.toString()?.takeIf { s -> ID.matches(s) } }
+
+    suspend fun setLiked(uid: String, trackId: String, liked: Boolean) {
+        post("users/$uid/likes/tracks/" + (if (liked) "add-multiple" else "remove"), mapOf("track-ids" to trackId))
+    }
+
+    suspend fun playlists(uid: String): List<Playlist> =
+        get("users/$uid/playlists/list").optJSONArray("result").objects().mapNotNull { parsePlaylist(it) }
+
+    suspend fun playlist(uid: String, kind: String): Pair<Playlist, List<Track>> {
+        val r = get("users/$uid/playlists/$kind").getJSONObject("result")
+        val p = parsePlaylist(r) ?: throw ApiException("Плейлист не найден")
+        val items = r.optJSONArray("tracks").objects()
+        val full = items.mapNotNull { it.optJSONObject("track")?.let(::parseTrack) }
+        // Large playlists come with IDs only: fetch the rest.
+        val missing = items.filter { it.optJSONObject("track") == null }.mapNotNull { it.opt("id")?.toString()?.takeIf { s -> ID.matches(s) } }
+        return p to (full + tracks(missing))
+    }
+
+    // ---- Audio --------------------------------------------------------------------------------
+    /** The best MP3 Yandex gives this account, through the signed storage link its apps use. */
+    /** The stream for [trackId] at the best bitrate up to [maxKbps] (the lowest one if all are higher). */
+    suspend fun streamUrl(trackId: String, maxKbps: Int = 320): StreamUrl = withContext(Dispatchers.IO) {
+        val infos = get("tracks/$trackId/download-info").optJSONArray("result").objects()
+            .filter { it.optString("codec") == "mp3" }
+        val full = infos.filter { !it.optBoolean("preview") }.ifEmpty { infos }
+        val best = full.filter { it.optInt("bitrateInKbps") <= maxKbps }.maxByOrNull { it.optInt("bitrateInKbps") }
+            ?: full.minByOrNull { it.optInt("bitrateInKbps") }
+            ?: throw ApiException("Яндекс не отдаёт этот трек")
+        val xml = http.newCall(request(best.getString("downloadInfoUrl")).build()).execute().use { it.body?.string().orEmpty() }
+        fun tag(name: String) = Regex("<$name>([^<]+)</$name>").find(xml)?.groupValues?.get(1) ?: throw ApiException("Нет ссылки на файл")
+        val host = tag("host"); val path = tag("path"); val ts = tag("ts"); val s = tag("s")
+        val sign = md5(SALT + path.removePrefix("/") + s)
+        StreamUrl("https://$host/get-mp3/$sign/$ts$path", best.optBoolean("preview"))
+    }
+
+    companion object {
+        const val BASE = "https://api.music.yandex.net/"
+        const val CLIENT = "YandexMusicAndroid/24023621"
+        private const val SALT = "XGRlBW9FXlekgbPrRHuSiA"
+
+        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+        private fun md5(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+
+        fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+        fun JSONArray?.arrays(): List<JSONArray> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONArray(it) }
+        private fun JSONObject.idString(key: String = "id"): String? = opt(key)?.toString()?.takeIf { ID.matches(it) }
+
+        fun parseArtists(a: JSONArray?): List<ArtistRef> =
+            a.objects().mapNotNull { o -> o.idString()?.let { ArtistRef(it, o.optString("name")) } }
+
+        fun parseTrack(o: JSONObject): Track? {
+            val id = o.idString() ?: o.optString("id").substringBefore(':').takeIf { ID.matches(it) } ?: return null
+            val album = o.optJSONArray("albums").objects().firstOrNull()
+            val cover = o.optString("coverUri").ifEmpty { album?.optString("coverUri").orEmpty() }.ifEmpty { null }
+            return Track(
+                id = id,
+                albumId = album?.idString(),
+                title = o.optString("title"),
+                version = o.optString("version").ifEmpty { null },
+                artists = parseArtists(o.optJSONArray("artists")),
+                coverUri = cover,
+                durationMs = o.optLong("durationMs"),
+                available = o.optBoolean("available", true),
+                explicit = o.optString("contentWarning") == "explicit",
+            )
+        }
+
+        fun parseAlbum(o: JSONObject): Album? {
+            val id = o.idString() ?: return null
+            return Album(id, o.optString("title"), parseArtists(o.optJSONArray("artists")),
+                o.optString("coverUri").ifEmpty { null }, o.optInt("year").takeIf { it > 0 }, o.optInt("trackCount"))
+        }
+
+        fun parseArtist(o: JSONObject): Artist? {
+            val id = o.idString() ?: return null
+            return Artist(id, o.optString("name"), o.optJSONObject("cover")?.optString("uri")?.ifEmpty { null })
+        }
+
+        fun parsePlaylist(o: JSONObject): Playlist? {
+            val uid = o.opt("uid")?.toString() ?: o.optJSONObject("owner")?.opt("uid")?.toString() ?: return null
+            val kind = o.opt("kind")?.toString() ?: return null
+            val cover = o.optJSONObject("cover")?.let { c -> c.optString("uri").ifEmpty { c.optJSONArray("itemsUri")?.optString(0) } }
+                ?: o.optString("ogImage").ifEmpty { null }
+            return Playlist(uid, kind, o.optString("title"), cover?.ifEmpty { null }, o.optInt("trackCount"),
+                o.optJSONObject("owner")?.let { it.optString("name").ifEmpty { it.optString("login") } })
+        }
+    }
+}
