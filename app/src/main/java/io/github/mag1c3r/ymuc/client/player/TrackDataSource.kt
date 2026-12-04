@@ -54,8 +54,12 @@ class TrackDataSource(private val app: App) : DataSource {
             val f = runCatching { runBlocking { app.restore.audioFile(id) } }.onFailure { error = it as? Exception }.getOrNull()
             if (f != null) {
                 Log.i("YMUC", "track $id: base")
+                app.restore.reportSuccess(id)
                 return delegate(FileDataSource(), dataSpec.buildUpon().setUri(Uri.fromFile(f)).build())
             }
+            val title = app.track(id)?.let { "${it.artistLine} — ${it.fullTitle}" } ?: id
+            app.restore.reportFailure(id, title,
+                if (!app.online()) "нет интернета" else error?.message?.takeIf { it.isNotBlank() } ?: "база не ответила за минуту")
         }
         if (download.isFile) return delegate(EncryptedFileDataSource(app.downloads.key), dataSpec)
 

@@ -22,6 +22,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** A base track that played in Yandex's version because the base did not give its audio. */
+data class BaseFailure(val trackId: String, val title: String, val reason: String, val time: Long = System.currentTimeMillis())
+
 /** What the settings screen shows about the mod. */
 data class ModState(
     val loaded: Boolean = false,
@@ -41,9 +44,13 @@ data class ModState(
  */
 class Restore(context: Context) {
     private val host = ServiceHost(context)
+    private val prefs = context.getSharedPreferences("mod", Context.MODE_PRIVATE)
+    /** The base's track IDs from the last successful load: known at once on the next launch. */
+    private val idsFile = File(context.filesDir, "base-ids.txt")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val audioDir = File(context.cacheDir, "base-audio").apply { mkdirs() }
-    private val audioLock = Mutex()
+    private val audioLocks = HashMap<String, Mutex>()
+    private fun audioLock(id: String) = synchronized(audioLocks) { audioLocks.getOrPut(id) { Mutex() } }
 
     private val _state = MutableStateFlow(ModState())
     val state: StateFlow<ModState> = _state
@@ -55,12 +62,28 @@ class Restore(context: Context) {
     @Volatile private var albumVolumes: Map<String, List<List<String>>> = emptyMap()
     @Volatile private var artistInsertions: Map<String, List<Pair<String, Int>>> = emptyMap()
 
+    private val _failure = MutableStateFlow<BaseFailure?>(null)
+    /** The last base track that could not play uncensored; cleared when one plays from the base. */
+    val failure: StateFlow<BaseFailure?> = _failure
+
     init {
+        // Without this, a track played before the catalogue loads (or when it fails to load)
+        // is not known as a base track and silently plays Yandex's possibly censored version.
+        ids = runCatching { idsFile.readLines().filter { ID.matches(it) }.toHashSet() }.getOrDefault(emptySet())
         host.onChanged = { refresh() }
         refresh()
     }
 
-    val enabled: Boolean get() = _state.value.enabled
+    val enabled: Boolean get() = if (_state.value.loaded && _state.value.error.isEmpty()) _state.value.enabled else prefs.getBoolean("enabled", true)
+
+    fun reportFailure(id: String, title: String, reason: String) { _failure.value = BaseFailure(id, title, reason) }
+    fun reportSuccess(id: String) { if (_failure.value != null) _failure.value = null }
+
+    /** Loads the base's audio for [id] ahead of time (the next track in the queue). */
+    fun prefetch(id: String) {
+        if (!inBase(id) || hasAudio(id)) return
+        scope.launch(Dispatchers.IO) { runCatching { audioFile(id) } }
+    }
 
     fun inBase(id: String) = enabled && id in ids
 
@@ -80,13 +103,19 @@ class Restore(context: Context) {
                 return@launch
             }
             withContext(Dispatchers.Default) { parse(r) }
+            val enabled = r.optBoolean("enabled")
+            prefs.edit().putBoolean("enabled", enabled).apply()
+            if (enabled && ids.isNotEmpty()) withContext(Dispatchers.IO) {
+                runCatching { val tmp = File(idsFile.path + ".tmp"); tmp.writeText(ids.joinToString("\n")); tmp.renameTo(idsFile) }
+            }
             _state.value = ModState(true, r.optBoolean("enabled"), r.optBoolean("externalAllowed"), r.optInt("count"), r.optString("error"))
         }
     }
 
     private fun parse(r: JSONObject) {
         val enabled = r.optBoolean("enabled")
-        ids = if (!enabled) emptySet() else r.optJSONArray("ids").strings().filter { ID.matches(it) }.toHashSet()
+        val fresh = r.optJSONArray("ids").strings().filter { ID.matches(it) }.toHashSet()
+        ids = if (!enabled) emptySet() else fresh.ifEmpty { ids }
         val m = r.optJSONObject("meta") ?: JSONObject()
         titles = m.optJSONObject("tracks").entries().mapNotNull { (k, v) -> (v as? JSONObject)?.optString("title")?.takeIf { it.isNotEmpty() }?.let { k to it } }.toMap()
         names = m.optJSONObject("names").entries().mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap()
@@ -201,7 +230,7 @@ class Restore(context: Context) {
     }
 
     /** Full audio of a base track as a local MP3 (kept in the cache folder). */
-    suspend fun audioFile(id: String): File? = audioLock.withLock {
+    suspend fun audioFile(id: String): File? = audioLock(id).withLock {
         val f = File(audioDir, "$id.mp3")
         if (f.length() > 0) return f
         val r = withTimeoutOrNull(60_000) { runCatching { host.message(JSONObject().put("type", "audio").put("id", id)) }.getOrNull() } ?: return null

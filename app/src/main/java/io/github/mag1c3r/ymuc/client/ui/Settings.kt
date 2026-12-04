@@ -3,6 +3,8 @@ package io.github.mag1c3r.ymuc.client.ui
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.graphics.Bitmap
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -18,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.foundation.clickable
@@ -58,6 +61,14 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
     var tick by remember { mutableIntStateOf(0) }
     var licenses by remember { mutableStateOf(false) }
     var qualityDialog by remember { mutableStateOf<String?>(null) }
+    // Re-read «Работа в фоне» after the system dialog closes.
+    var resumes by remember { mutableIntStateOf(0) }
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+    androidx.compose.runtime.DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) resumes++ }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ScreenHeader("Настройки", nav)
@@ -72,7 +83,28 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         Toggle("Внешние источники", "Брать аудио заблокированных треков из сторонних баз (FckCensorData, FkCensorData), а не только из «Нашей базы»", mod.externalAllowed, enabled = mod.enabled) {
             scope.launch { app.restore.setExternalAllowed(it) }
         }
+        val failure by app.restore.failure.collectAsState()
         Line("База", if (!mod.loaded) "Загрузка…" else if (mod.error.isNotEmpty()) mod.error else "${tracksWord(mod.count)}", "Обновить") { app.restore.refresh(force = true) }
+        failure?.let { f ->
+            Text(
+                "Не удалось включить без цензуры: ${f.title} (${f.reason}). Если трек всё же заиграл, это версия Яндекса. " +
+                    "Проверьте интернет и «Работу в фоне» ниже, затем включите трек ещё раз.",
+                color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            )
+        }
+        val power = context.getSystemService(PowerManager::class.java)
+        val unrestricted = remember(resumes) { power?.isIgnoringBatteryOptimizations(context.packageName) == true }
+        Line(
+            "Работа в фоне",
+            if (unrestricted) "Без ограничений: база успевает загрузить следующий трек"
+            else "Система может урезать сеть в фоне, и трек из базы сыграет в версии Яндекса",
+            if (unrestricted) null else "Разрешить",
+        ) {
+            val pkg = Uri.parse("package:${context.packageName}")
+            runCatching { context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg)) }
+                .recoverCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        }
 
         Group("Качество звука")
         val streamQuality by app.quality.stream.collectAsState()

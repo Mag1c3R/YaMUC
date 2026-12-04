@@ -66,8 +66,12 @@ class PlayerController(private val context: Context, private val app: App) {
         controller?.let(action) ?: run { waiting += action; connect() }
     }
 
+    private var prefetched: String? = null
+
     private fun update() {
         val c = controller ?: return
+        // Get the next base track's original ready while this one plays (the network may be cut in the background).
+        if (c.hasNextMediaItem()) c.getMediaItemAt(c.nextMediaItemIndex).mediaId.takeIf { it != prefetched }?.let { prefetched = it; app.restore.prefetch(it) }
         val id = c.currentMediaItem?.mediaId
         _state.value = NowPlaying(
             track = id?.let { app.track(it) },

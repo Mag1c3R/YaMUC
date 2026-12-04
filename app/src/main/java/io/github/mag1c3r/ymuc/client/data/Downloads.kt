@@ -146,7 +146,10 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
         restore.ready()
         var lastError: Exception? = null
         if (restore.inBase(track.id)) {
-            try { fetchFromBase(track, out); return true } catch (e: Exception) { lastError = e }
+            try { fetchFromBase(track, out); restore.reportSuccess(track.id); return true } catch (e: Exception) {
+                lastError = e
+                restore.reportFailure(track.id, "${track.artistLine} — ${track.fullTitle}", "скачан у Яндекса: ${e.message ?: "база не ответила"}")
+            }
         }
         if (track.available) {
             try {
