@@ -3,9 +3,14 @@
 **YaMUC** — клиент Яндекс Музыки для Android со встроенной антицензурой. Обычное приложение, как оригинальное, но заблокированные треки в нём играют.
 
 <p>
-  <img src="docs/home.png" width="240" alt="Главная">
-  <img src="docs/search.png" width="240" alt="Поиск">
-  <img src="docs/player.png" width="240" alt="Плеер">
+  <img src="docs/home.png" width="250" alt="Главная: чарт, «Мне нравится», «Скачанные», «База мода»">
+  <img src="docs/player.png" width="250" alt="Плеер: фон под цвет обложки">
+  <img src="docs/search.png" width="250" alt="Поиск: треки из базы играют, у текущего — эквалайзер">
+</p>
+<p>
+  <img src="docs/album.png" width="250" alt="Альбом: «Слушать», «Перемешать», «Скачать»">
+  <img src="docs/settings.png" width="250" alt="Настройки: антицензура, база, качество звука">
+  <img src="docs/about.png" width="250" alt="О приложении">
 </p>
 
 ## Что умеет
