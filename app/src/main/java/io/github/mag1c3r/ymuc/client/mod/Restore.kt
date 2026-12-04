@@ -1,26 +1,35 @@
 package io.github.mag1c3r.ymuc.client.mod
 
 import android.content.Context
-import android.util.Base64
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.C
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.ContentMetadata
+import io.github.mag1c3r.ymuc.client.App
 import io.github.mag1c3r.ymuc.client.data.Album
 import io.github.mag1c3r.ymuc.client.data.Api
 import io.github.mag1c3r.ymuc.client.data.ArtistRef
 import io.github.mag1c3r.ymuc.client.data.ID
 import io.github.mag1c3r.ymuc.client.data.Track
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 
 /** A base track that played in Yandex's version because the base did not give its audio. */
 data class BaseFailure(val trackId: String, val title: String, val reason: String, val time: Long = System.currentTimeMillis())
@@ -42,6 +51,7 @@ data class ModState(
  *  - search also finds tracks Yandex removed from its results;
  *  - audio of blocked tracks comes from the base through the shared service.
  */
+@OptIn(UnstableApi::class)
 class Restore(context: Context) {
     private val host = ServiceHost(context)
     private val prefs = context.getSharedPreferences("mod", Context.MODE_PRIVATE)
@@ -49,8 +59,6 @@ class Restore(context: Context) {
     private val idsFile = File(context.filesDir, "base-ids.txt")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val audioDir = File(context.cacheDir, "base-audio").apply { mkdirs() }
-    private val audioLocks = HashMap<String, Mutex>()
-    private fun audioLock(id: String) = synchronized(audioLocks) { audioLocks.getOrPut(id) { Mutex() } }
 
     private val _state = MutableStateFlow(ModState())
     val state: StateFlow<ModState> = _state
@@ -79,10 +87,21 @@ class Restore(context: Context) {
     fun reportFailure(id: String, title: String, reason: String) { _failure.value = BaseFailure(id, title, reason) }
     fun reportSuccess(id: String) { if (_failure.value != null) _failure.value = null }
 
-    /** Loads the base's audio for [id] ahead of time (the next track in the queue). */
+    private var prefetchJob: Job? = null
+
+    /** Loads the base's audio for [id] into the playback cache ahead of time (the next track in the queue). */
     fun prefetch(id: String) {
         if (!inBase(id) || hasAudio(id)) return
-        scope.launch(Dispatchers.IO) { runCatching { audioFile(id) } }
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch(Dispatchers.IO) {
+            for (url in runCatching { sources(id) }.getOrDefault(emptyList())) {
+                val writer = CacheWriter(App.instance.cacheFactory.createDataSourceForDownloading(),
+                    DataSpec.Builder().setUri(url).setKey(cacheKey(id)).build(), null, null)
+                val stop = currentCoroutineContext()[Job]?.invokeOnCompletion { writer.cancel() }
+                try { writer.cache(); return@launch } catch (_: IOException) { } finally { stop?.dispose() }
+                if (currentCoroutineContext()[Job]?.isActive == false) return@launch
+            }
+        }
     }
 
     fun inBase(id: String) = enabled && id in ids
@@ -93,7 +112,19 @@ class Restore(context: Context) {
     }
 
     /** The base's audio for [id] is already on the phone (plays offline). */
-    fun hasAudio(id: String) = File(audioDir, "$id.mp3").length() > 0
+    fun hasAudio(id: String) = legacyFile(id) != null || cachedFully(id)
+
+    /** Key of a base track's audio in the playback cache. */
+    fun cacheKey(id: String) = "b:$id"
+
+    /** Whole base audio downloaded by versions before 0.1.3 (cacheDir/base-audio). */
+    fun legacyFile(id: String): File? = File(audioDir, "$id.mp3").takeIf { it.length() > 0 }
+
+    fun cachedFully(id: String): Boolean = runCatching {
+        val cache = App.instance.mediaCache
+        val length = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey(id)))
+        length > 0 && cache.isCached(cacheKey(id), 0, length)
+    }.getOrDefault(false)
 
     fun refresh(force: Boolean = false) {
         scope.launch {
@@ -229,18 +260,42 @@ class Restore(context: Context) {
         return runCatching { api.tracks(hits.map { it.id }) }.getOrDefault(emptyList()).map(::fix)
     }
 
-    /** Full audio of a base track as a local MP3 (kept in the cache folder). */
-    suspend fun audioFile(id: String): File? = audioLock(id).withLock {
-        val f = File(audioDir, "$id.mp3")
-        if (f.length() > 0) return f
-        val r = withTimeoutOrNull(60_000) { runCatching { host.message(JSONObject().put("type", "audio").put("id", id)) }.getOrNull() } ?: return null
-        if (!r.optBoolean("ok")) throw IllegalStateException(r.optString("error").ifEmpty { "Не удалось загрузить трек из базы" })
-        val bytes = withContext(Dispatchers.Default) { Base64.decode(r.optString("base64"), Base64.DEFAULT) }
-        withContext(Dispatchers.IO) {
-            val tmp = File(audioDir, "$id.part"); tmp.writeBytes(bytes); tmp.renameTo(f)
-            trimAudioCache()
+    private val sourceCache = HashMap<String, List<String>>()
+
+    /**
+     * Where the base keeps the audio of [id]: checked URLs, own source first. The client streams
+     * them itself like any track, so a slow mobile network only means a longer buffer, not a failure
+     * (the service's audio() must fetch the whole file within a few seconds).
+     */
+    suspend fun sources(id: String): List<String> {
+        synchronized(sourceCache) { sourceCache[id] }?.let { return it }
+        val r = withTimeoutOrNull(20_000) { runCatching { host.message(JSONObject().put("type", "sources").put("id", id)) }.getOrNull() }
+            ?: throw IOException("служба мода не ответила")
+        if (!r.optBoolean("ok")) throw IOException(r.optString("error").ifEmpty { "трека нет в базе" })
+        val urls = r.optJSONArray("urls").strings().filter(::trustedUrl)
+        if (urls.isEmpty()) throw IOException("у трека нет источника")
+        synchronized(sourceCache) { sourceCache[id] = urls }
+        return urls
+    }
+
+    private fun trustedUrl(url: String) = runCatching {
+        val u = java.net.URI(url)
+        u.scheme == "https" && u.host == "raw.githubusercontent.com" && u.port == -1 && u.userInfo == null
+    }.getOrDefault(false)
+
+    /** Reads the whole base audio of [id] (for «Скачанные»), through the playback cache, with no deadline. */
+    suspend fun <T> readAudio(id: String, block: (InputStream, Long) -> T): T = withContext(Dispatchers.IO) {
+        legacyFile(id)?.let { f -> return@withContext f.inputStream().use { block(it, f.length()) } }
+        var error: Exception? = null
+        for (url in sources(id)) {
+            val source = App.instance.cacheFactory.createDataSource()
+            val spec = DataSpec.Builder().setUri(url).setKey(cacheKey(id)).build()
+            try {
+                val length = source.open(spec)
+                return@withContext block(source.asStream(), length)
+            } catch (e: IOException) { error = e } finally { runCatching { source.close() } }
         }
-        f
+        throw error ?: IOException("база не отдала трек")
     }
 
     private fun trimAudioCache(limit: Long = 300L * 1024 * 1024) {
@@ -255,6 +310,10 @@ class Restore(context: Context) {
     data class BaseHit(val id: String, val title: String, val artists: String, val durationMs: Long, val synthetic: Boolean)
 
     private companion object {
+        fun DataSource.asStream(): InputStream = object : InputStream() {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = this@asStream.read(b, off, len).let { if (it == C.RESULT_END_OF_INPUT) -1 else it }
+            override fun read(): Int { val one = ByteArray(1); var n: Int; do { n = read(one, 0, 1) } while (n == 0); return if (n < 0) -1 else one[0].toInt() and 0xFF }
+        }
         fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { optString(it) }
         fun JSONObject?.entries(): List<Pair<String, Any?>> = if (this == null) emptyList() else keys().asSequence().map { it to opt(it) }.toList()
     }

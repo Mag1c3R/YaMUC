@@ -171,8 +171,7 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
 
     private suspend fun fetchFromBase(track: Track, out: File) {
         progress(track.id, 0.1f)
-        val f = restore.audioFile(track.id) ?: throw ApiException("База не отдала трек")
-        f.inputStream().use { encrypt(it, f.length(), out) { p -> progress(track.id, 0.1f + p * 0.9f) } }
+        restore.readAudio(track.id) { input, length -> encrypt(input, length, out) { p -> progress(track.id, 0.1f + p * 0.9f) } }
     }
 
     private fun progress(id: String, p: Float) = _state.update { it + (id to DownloadState.Running(p.coerceIn(0f, 1f))) }

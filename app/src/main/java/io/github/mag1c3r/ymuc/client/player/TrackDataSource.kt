@@ -24,7 +24,8 @@ import kotlin.math.min
  * ymuc://track/<id> → where the audio actually is, in this order:
  *  1. «Скачанные» (encrypted file inside the app), when it holds the original;
  *  2. the mod's base for every track it has: that is the uncensored original, while Yandex
- *     may serve a censored version of the same track even with Plus (as the desktop mod does);
+ *     may serve a censored version of the same track even with Plus (as the desktop mod does).
+ *     It is streamed and cached like Yandex's audio (key b:<id>), never downloaded whole first;
  *  3. the playback cache, when the whole track is already there (works offline);
  *  4. Yandex's own stream for this account (cached while it plays).
  */
@@ -49,29 +50,44 @@ class TrackDataSource(private val app: App) : DataSource {
         if (download.isFile && app.downloads.isOriginal(id)) return delegate(EncryptedFileDataSource(app.downloads.key), dataSpec)
 
         var error: Exception? = null
-        // Offline the base can only give what is already on the phone; a saved copy is better than waiting.
-        if (inBase && (app.online() || app.restore.hasAudio(id) || !download.isFile)) {
-            val f = runCatching { runBlocking { app.restore.audioFile(id) } }.onFailure { error = it as? Exception }.getOrNull()
-            if (f != null) {
-                Log.i("YMUC", "track $id: base")
-                app.restore.reportSuccess(id)
-                return delegate(FileDataSource(), dataSpec.buildUpon().setUri(Uri.fromFile(f)).build())
-            }
-            val title = app.track(id)?.let { "${it.artistLine} — ${it.fullTitle}" } ?: id
-            app.restore.reportFailure(id, title,
-                if (!app.online()) "нет интернета" else error?.message?.takeIf { it.isNotBlank() } ?: "база не ответила за минуту")
-        }
-        if (download.isFile) return delegate(EncryptedFileDataSource(app.downloads.key), dataSpec)
-
-        // Each quality is cached apart, so switching to «Превосходное» really brings the better file.
-        val quality = app.quality.stream.value
-        val cacheKey = "y:$id:${quality.kbps}"
         val cache = app.mediaCache
         fun cached(key: String): Boolean {
             val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
             return length > 0 && cache.isCached(key, 0, length)
         }
         fun fromCache(key: String) = delegate(app.cacheFactory.createDataSource(), dataSpec.buildUpon().setUri("https://cache.invalid/$id").setKey(key).build())
+
+        // Offline the base can only give what is already on the phone; a saved copy is better than waiting.
+        if (inBase && (app.online() || app.restore.hasAudio(id) || !download.isFile)) {
+            val restore = app.restore
+            restore.legacyFile(id)?.let { f ->
+                Log.i("YMUC", "track $id: base (file)"); restore.reportSuccess(id)
+                return delegate(FileDataSource(), dataSpec.buildUpon().setUri(Uri.fromFile(f)).build())
+            }
+            val key = restore.cacheKey(id)
+            if (cached(key)) { Log.i("YMUC", "track $id: base (cache)"); restore.reportSuccess(id); return fromCache(key) }
+            // Streamed like any other track: a slow network buffers longer instead of failing.
+            val urls = runCatching { runBlocking { restore.sources(id) } }.onFailure { error = it as? Exception }.getOrDefault(emptyList())
+            for (url in urls) {
+                try {
+                    val n = delegate(app.cacheFactory.createDataSource(), dataSpec.buildUpon().setUri(url).setKey(key).build())
+                    Log.i("YMUC", "track $id: base")
+                    restore.reportSuccess(id)
+                    return n
+                } catch (e: IOException) {
+                    error = e; runCatching { inner?.close() }; inner = null
+                    Log.w("YMUC", "track $id: base source failed: ${e.message}")
+                }
+            }
+            val title = app.track(id)?.let { "${it.artistLine} — ${it.fullTitle}" } ?: id
+            restore.reportFailure(id, title,
+                if (!app.online()) "нет интернета" else error?.message?.takeIf { it.isNotBlank() } ?: "источник базы недоступен")
+        }
+        if (download.isFile) return delegate(EncryptedFileDataSource(app.downloads.key), dataSpec)
+
+        // Each quality is cached apart, so switching to «Превосходное» really brings the better file.
+        val quality = app.quality.stream.value
+        val cacheKey = "y:$id:${quality.kbps}"
         if (cached(cacheKey)) return fromCache(cacheKey)
 
         val track = app.track(id)
