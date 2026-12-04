@@ -47,8 +47,11 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
     private val _state = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     val state: StateFlow<Map<String, DownloadState>> = _state
 
+    private val prefs = context.getSharedPreferences("downloads", Context.MODE_PRIVATE)
+    /** Downloads whose audio came from the mod's base, i.e. the uncensored original. */
+    private val fromBase = HashSet(prefs.getStringSet("fromBase", emptySet()) ?: emptySet())
+
     init {
-        val prefs = context.getSharedPreferences("downloads", Context.MODE_PRIVATE)
         key = prefs.getString("key", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
             ?: ByteArray(32).also { SecureRandom().nextBytes(it); prefs.edit().putString("key", Base64.encodeToString(it, Base64.NO_WRAP)).apply() }
         _tracks.value = runCatching {
@@ -58,6 +61,43 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
     }
 
     fun file(id: String) = File(dir, "$id.ymd")
+
+    /** False for a base track whose file came from Yandex: Yandex's copy may be the censored one. */
+    fun isOriginal(id: String) = id in fromBase || !restore.inBase(id)
+
+    private fun markSource(id: String, base: Boolean) = synchronized(fromBase) {
+        if (if (base) fromBase.add(id) else fromBase.remove(id)) prefs.edit().putStringSet("fromBase", HashSet(fromBase)).apply()
+    }
+
+    /**
+     * Re-downloads from the base every saved base track whose file came from Yandex
+     * (versions before 0.1.1 took Yandex's audio, which is censored for some tracks).
+     * The old file keeps playing until the original replaces it.
+     */
+    fun replaceCensored() {
+        scope.launch {
+            restore.ready()
+            for (track in _tracks.value) {
+                if (isOriginal(track.id) || jobs[track.id]?.isActive == true) continue
+                _state.update { it + (track.id to DownloadState.Running(0f)) }
+                val job = scope.launch {
+                    val tmp = File(dir, "${track.id}.part")
+                    try {
+                        fetchFromBase(track, tmp)
+                        tmp.renameTo(file(track.id))
+                        markSource(track.id, true)
+                        android.util.Log.i("YMUC", "download ${track.id}: replaced with the base original")
+                    } catch (_: Exception) {
+                        tmp.delete()
+                    } finally {
+                        _state.update { it - track.id }
+                    }
+                }
+                jobs[track.id] = job
+                job.join()
+            }
+        }
+    }
     fun isDownloaded(id: String) = _tracks.value.any { it.id == id }
 
     private fun save() {
@@ -71,8 +111,9 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
         jobs[track.id] = scope.launch {
             try {
                 val tmp = File(dir, "${track.id}.part")
-                fetchInto(track, tmp)
+                val base = fetchInto(track, tmp)
                 tmp.renameTo(file(track.id))
+                markSource(track.id, base)
                 synchronized(this@Downloads) { _tracks.update { listOf(track) + it.filter { t -> t.id != track.id } }; save() }
                 _state.update { it - track.id }
             } catch (e: Exception) {
@@ -87,6 +128,7 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
     fun remove(id: String) {
         jobs.remove(id)?.cancel()
         file(id).delete()
+        markSource(id, false)
         synchronized(this) { _tracks.update { it.filter { t -> t.id != id } }; save() }
         _state.update { it - id }
     }
@@ -95,9 +137,17 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
 
     fun totalSize(): Long = dir.listFiles()?.filter { it.name.endsWith(".ymd") }?.sumOf { it.length() } ?: 0
 
-    /** Full audio only: Yandex's full track for this account, or the base's copy of a blocked track. */
-    private suspend fun fetchInto(track: Track, out: File) {
+    /**
+     * Full audio only. A track from the mod's base is taken from the base: that is the original,
+     * while Yandex may serve a censored version of it. Other tracks come from Yandex (full stream
+     * for this account). Returns true when the audio came from the base.
+     */
+    private suspend fun fetchInto(track: Track, out: File): Boolean {
+        restore.ready()
         var lastError: Exception? = null
+        if (restore.inBase(track.id)) {
+            try { fetchFromBase(track, out); return true } catch (e: Exception) { lastError = e }
+        }
         if (track.available) {
             try {
                 val s = api.streamUrl(track.id, App.instance.quality.download.value.kbps)
@@ -108,18 +158,18 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
                         val body = it.body ?: throw ApiException("Пустой ответ")
                         encrypt(body.byteStream(), body.contentLength(), out) { p -> progress(track.id, p) }
                     }
-                    return
+                    return false
                 }
-                lastError = ApiException("Яндекс даёт только превью: нужен вход и Плюс")
-            } catch (e: Exception) { lastError = e }
-        }
-        if (restore.inBase(track.id)) {
-            progress(track.id, 0.1f)
-            val f = restore.audioFile(track.id) ?: throw ApiException("База не отдала трек")
-            f.inputStream().use { encrypt(it, f.length(), out) { p -> progress(track.id, 0.1f + p * 0.9f) } }
-            return
+                lastError = lastError ?: ApiException("Яндекс даёт только превью: нужен вход и Плюс")
+            } catch (e: Exception) { lastError = lastError ?: e }
         }
         throw lastError ?: ApiException("Трек недоступен")
+    }
+
+    private suspend fun fetchFromBase(track: Track, out: File) {
+        progress(track.id, 0.1f)
+        val f = restore.audioFile(track.id) ?: throw ApiException("База не отдала трек")
+        f.inputStream().use { encrypt(it, f.length(), out) { p -> progress(track.id, 0.1f + p * 0.9f) } }
     }
 
     private fun progress(id: String, p: Float) = _state.update { it + (id to DownloadState.Running(p.coerceIn(0f, 1f))) }

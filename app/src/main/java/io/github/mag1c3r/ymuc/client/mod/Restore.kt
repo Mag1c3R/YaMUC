@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,6 +63,14 @@ class Restore(context: Context) {
     val enabled: Boolean get() = _state.value.enabled
 
     fun inBase(id: String) = enabled && id in ids
+
+    /** Waits (briefly) for the catalogue, so a track played right after launch still gets the base's audio. */
+    suspend fun ready(timeoutMs: Long = 8_000) {
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { state.first { it.loaded } }
+    }
+
+    /** The base's audio for [id] is already on the phone (plays offline). */
+    fun hasAudio(id: String) = File(audioDir, "$id.mp3").length() > 0
 
     fun refresh(force: Boolean = false) {
         scope.launch {

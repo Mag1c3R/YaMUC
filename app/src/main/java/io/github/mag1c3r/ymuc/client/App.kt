@@ -48,6 +48,7 @@ class App : Application() {
         api = Api(auth)
         restore = Restore(this)
         downloads = Downloads(this, api, restore)
+        downloads.replaceCensored()
         downloads.tracks.value.forEach(::remember)
         // Recently played audio stays on the device (up to 1 GB) and plays without network.
         mediaCache = SimpleCache(File(cacheDir, "media"), LeastRecentlyUsedCacheEvictor(1024L * 1024 * 1024), StandaloneDatabaseProvider(this))
@@ -85,6 +86,13 @@ class App : Application() {
     fun signOut() {
         auth.signOut()
         _likes.value = emptySet()
+    }
+
+    /** The phone has a working internet connection. */
+    fun online(): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     fun cacheSize(): Long = runCatching { mediaCache.cacheSpace }.getOrDefault(0) + restore.audioCacheSize()
