@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -110,6 +111,8 @@ class MainActivity : ComponentActivity() {
 private data class Tab(val route: String, val title: String, val icon: ImageVector)
 private val tabs = listOf(Tab("home", "Главная", Icons.Filled.Home), Tab("search", "Поиск", Icons.Filled.Search), Tab("collection", "Коллекция", Icons.Filled.LibraryMusic))
 
+private val SETTINGS_ROUTES = setOf("settings", "equalizer", "whatsnew")
+
 @Composable
 private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     val app = App.instance
@@ -127,6 +130,11 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
             bottomBar = {
                 if (route != "login") Column {
                     MiniPlayer(onOpen = { playerOpen = true })
+                    // Settings and the screens opened from them sit above the tabs, so the tabs hide there:
+                    // with settings open inside one tab, switching tabs was confusing. Back returns.
+                    val showTabs = route !in SETTINGS_ROUTES
+                    if (!showTabs) androidx.compose.foundation.layout.Spacer(Modifier.navigationBarsPadding())
+                    AnimatedVisibility(showTabs, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
                     NavigationBar(containerColor = Color(0xFF141414)) {
                         tabs.forEach { tab ->
                             val selected = entry?.destination?.hierarchy?.any { it.route == tab.route } == true
@@ -148,6 +156,7 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
                                     selectedTextColor = Accent, unselectedIconColor = Muted, unselectedTextColor = Muted),
                             )
                         }
+                    }
                     }
                 }
             },
