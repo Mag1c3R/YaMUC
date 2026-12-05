@@ -81,6 +81,13 @@ class Restore(context: Context) {
         ids = runCatching { idsFile.readLines().filter { ID.matches(it) }.toHashSet() }.getOrDefault(emptySet())
         host.onChanged = { refresh() }
         refresh()
+        // The service keeps its saved base for 6 hours; a fresh app start checks GitHub anyway, in the
+        // background after the saved copy is shown, but not again when reopened within 15 minutes.
+        val now = System.currentTimeMillis()
+        if (now - prefs.getLong("baseCheckedAt", 0) > 15 * 60 * 1000L) {
+            prefs.edit().putLong("baseCheckedAt", now).apply()
+            refresh(force = true)
+        }
     }
 
     val enabled: Boolean get() = if (_state.value.loaded && _state.value.error.isEmpty()) _state.value.enabled else prefs.getBoolean("enabled", true)
