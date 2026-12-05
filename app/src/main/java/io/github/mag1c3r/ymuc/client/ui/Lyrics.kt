@@ -89,12 +89,15 @@ private fun SyncedLyrics(lyrics: Lyrics) {
     }
     LaunchedEffect(current) {
         if (current < 0 || System.currentTimeMillis() - userScrolledAt < 3000) return@LaunchedEffect
-        // Glide the current line to a third of the way down.
-        val target = list.layoutInfo.viewportSize.height / 3
-        fun offsetOf() = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == current }?.offset
-        if (offsetOf() == null) list.scrollToItem(current)
-        val off = offsetOf() ?: return@LaunchedEffect
-        list.animateScrollBy((off - target).toFloat(), androidx.compose.animation.core.spring(dampingRatio = 0.9f, stiffness = 120f))
+        // Glide the current line to the middle of the visible lyrics. Item offsets count from the
+        // content start, which sits contentPadding below the viewport top (viewportStartOffset < 0).
+        fun item() = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == current }
+        if (item() == null) list.scrollToItem(current)
+        val it = item() ?: return@LaunchedEffect
+        val info = list.layoutInfo
+        val onScreen = it.offset - info.viewportStartOffset
+        val target = info.viewportSize.height / 2 - it.size / 2
+        list.animateScrollBy((onScreen - target).toFloat(), androidx.compose.animation.core.spring(dampingRatio = 0.9f, stiffness = 120f))
     }
     Column(Modifier.fillMaxSize()) {
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().fadingEdges(0.1f, 0.18f), contentPadding = PaddingValues(vertical = 120.dp)) {
