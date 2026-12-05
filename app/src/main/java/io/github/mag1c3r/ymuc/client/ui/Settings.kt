@@ -131,6 +131,7 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         Line("Что нового", "Изменения по версиям", "Открыть") { nav.navigate("whatsnew") }
         Line("Лицензии открытого кода", "Уведомления сторонних компонентов", "Показать") { licenses = true }
         Text("Не связан с Яндексом.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
+        Spacer(Modifier.height(LocalBarInset.current))
     }
     qualityDialog?.let { which ->
         val current = if (which == "stream") app.quality.stream.value else app.quality.download.value

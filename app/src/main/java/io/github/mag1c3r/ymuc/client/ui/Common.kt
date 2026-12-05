@@ -266,7 +266,8 @@ fun Tile(title: String, subtitle: String?, cover: String?, size: Dp = 140.dp, ro
     }
 }
 
-val ListPadding = PaddingValues(bottom = 24.dp)
+/** Lists end above the floating glass mini player and tabs, and scroll on under them. */
+val ListPadding: PaddingValues @androidx.compose.runtime.Composable get() = PaddingValues(bottom = 24.dp + LocalBarInset.current)
 
 fun formatSize(bytes: Long): String = when {
     bytes >= 1L shl 30 -> "%.1f ГБ".format(bytes / (1L shl 30).toDouble())

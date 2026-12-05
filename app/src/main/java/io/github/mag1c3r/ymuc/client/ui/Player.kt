@@ -209,7 +209,7 @@ private fun PlayPauseIcon(playing: Boolean, tint: Color, size: Dp) {
 }
 
 @Composable
-fun MiniPlayer(onOpen: () -> Unit) {
+fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     var shown by remember { mutableStateOf<Track?>(null) }
@@ -225,10 +225,10 @@ fun MiniPlayer(onOpen: () -> Unit) {
         val threshold = with(density) { 90.dp.toPx() }
         var offset by remember { mutableFloatStateOf(0f) }
         val progress by animateFloatAsState(if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f, tween(250), label = "mini-progress")
-        Column(Modifier.fillMaxWidth().background(Color(0xFF1A1A1A)).clickable(onClick = onOpen)) {
+        Column(modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).clickable(onClick = onOpen)) {
             LinearProgressIndicator(progress = { progress }, color = Accent, trackColor = Color(0xFF2A2A2A), drawStopIndicator = {}, gapSize = 0.dp,
-                modifier = Modifier.fillMaxWidth().height(2.dp))
-            Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(2.dp))
+            Row(Modifier.padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Swipe the track left or right to skip, like in Yandex Music.
                 Box(
                     Modifier.weight(1f).draggable(
@@ -245,11 +245,12 @@ fun MiniPlayer(onOpen: () -> Unit) {
                 ) {
                     AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "mini-track") { t ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Cover(t.coverUri, 44.dp, radius = 6.dp)
+                            Cover(t.coverUri, 44.dp, radius = 14.dp)
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(t.fullTitle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, color = Color.White)
-                                Text(t.artistLine, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                                // Light enough to read on the glass, whatever scrolls under it.
+                                Text(t.artistLine, color = Color(0xFFD0D0D0), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
                             }
                         }
                     }

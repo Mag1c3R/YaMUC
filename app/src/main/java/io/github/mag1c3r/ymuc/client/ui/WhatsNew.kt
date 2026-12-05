@@ -95,7 +95,7 @@ fun WhatsNewScreen(nav: NavController) {
             return@Column
         }
         CompositionLocalProvider(LocalAppearStart provides start) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp + LocalBarInset.current),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 itemsIndexed(releases, key = { _, r -> r.version }) { i, r ->
                     val cmp = compareVersions(r.version, current)

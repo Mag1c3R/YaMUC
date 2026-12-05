@@ -154,6 +154,6 @@ private fun GainSlider(value: Float, modifier: Modifier, onChange: (Float) -> Un
 fun EqualizerScreen(nav: NavController) {
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("Эквалайзер", nav)
-        EqualizerPanel(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp))
+        EqualizerPanel(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp).padding(bottom = LocalBarInset.current))
     }
 }

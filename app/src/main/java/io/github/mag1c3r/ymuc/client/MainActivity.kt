@@ -24,17 +24,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -74,6 +66,39 @@ import io.github.mag1c3r.ymuc.client.ui.PlaylistScreen
 import io.github.mag1c3r.ymuc.client.ui.SearchScreen
 import io.github.mag1c3r.ymuc.client.ui.SettingsScreen
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import io.github.mag1c3r.ymuc.client.ui.Backdrop
+import io.github.mag1c3r.ymuc.client.ui.LocalBarInset
+import io.github.mag1c3r.ymuc.client.ui.backdropSource
+import io.github.mag1c3r.ymuc.client.ui.glass
+import io.github.mag1c3r.ymuc.client.ui.rememberBackdrop
+
 class MainActivity : ComponentActivity() {
     private lateinit var updater: Updater
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -108,8 +133,9 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class Tab(val route: String, val title: String, val icon: ImageVector)
-private val tabs = listOf(Tab("home", "Главная", Icons.Filled.Home), Tab("search", "Поиск", Icons.Filled.Search), Tab("collection", "Коллекция", Icons.Filled.LibraryMusic))
+// The same drawings as on iPhone (Assets.xcassets/tab-*.imageset).
+private data class Tab(val route: String, val title: String, val icon: Int)
+private val tabs = listOf(Tab("home", "Главная", R.drawable.ic_tab_home), Tab("search", "Поиск", R.drawable.ic_tab_search), Tab("collection", "Коллекция", R.drawable.ic_tab_collection))
 
 private val SETTINGS_ROUTES = setOf("settings", "equalizer", "whatsnew")
 
@@ -125,44 +151,35 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     LaunchedEffect(error) { error?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show(); app.player.clearError() } }
     val route = entry?.destination?.route
     Box(Modifier.fillMaxSize()) {
+        val backdrop = rememberBackdrop()
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                if (route != "login") Column {
-                    MiniPlayer(onOpen = { playerOpen = true })
+                // Floating liquid glass: the screens scroll on under the mini player and the tabs.
+                if (route != "login") Column(
+                    Modifier.navigationBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MiniPlayer(onOpen = { playerOpen = true }, modifier = Modifier.glass(backdrop, 22.dp))
                     // Settings and the screens opened from them sit above the tabs, so the tabs hide there:
                     // with settings open inside one tab, switching tabs was confusing. Back returns.
-                    val showTabs = route !in SETTINGS_ROUTES
-                    if (!showTabs) androidx.compose.foundation.layout.Spacer(Modifier.navigationBarsPadding())
-                    AnimatedVisibility(showTabs, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-                    NavigationBar(containerColor = Color(0xFF141414)) {
-                        tabs.forEach { tab ->
-                            val selected = entry?.destination?.hierarchy?.any { it.route == tab.route } == true
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    nav.navigate(tab.route) {
-                                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                        launchSingleTop = true; restoreState = true
-                                    }
-                                },
-                                icon = {
-                                    // The chosen tab's icon hops a little.
-                                    val hop = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
-                                    LaunchedEffect(selected) { if (selected) { hop.snapTo(1f); hop.animateTo(0f, spring(dampingRatio = 0.35f, stiffness = 380f)) } }
-                                    Icon(tab.icon, null, modifier = Modifier.graphicsLayer { translationY = -hop.value * 10f; scaleX = 1f + hop.value * 0.15f; scaleY = scaleX })
-                                }, label = { Text(tab.title) },
-                                colors = NavigationBarItemDefaults.colors(selectedIconColor = Color.Black, indicatorColor = Accent,
-                                    selectedTextColor = Accent, unselectedIconColor = Muted, unselectedTextColor = Muted),
-                            )
+                    AnimatedVisibility(route !in SETTINGS_ROUTES, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+                        val current = tabs.indexOfFirst { t -> entry?.destination?.hierarchy?.any { it.route == t.route } == true }
+                        GlassTabs(backdrop, current) { i ->
+                            nav.navigate(tabs[i].route) {
+                                popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true; restoreState = true
+                            }
                         }
-                    }
                     }
                 }
             },
         ) { padding ->
+            CompositionLocalProvider(LocalBarInset provides padding.calculateBottomPadding()) {
             NavHost(
-                nav, startDestination = "home", modifier = Modifier.padding(padding),
+                nav, startDestination = "home",
+                modifier = Modifier.padding(top = padding.calculateTopPadding(), bottom = if (route == "login") padding.calculateBottomPadding() else 0.dp)
+                    .backdropSource(backdrop),
                 enterTransition = { fadeIn(tween(220)) + slideInHorizontally(tween(280)) { it / 8 } },
                 exitTransition = { fadeOut(tween(160)) },
                 popEnterTransition = { fadeIn(tween(220)) },
@@ -183,6 +200,7 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
                 composable("artist-tracks/{id}") { ArtistTracksScreen(nav, it.arguments?.getString("id").orEmpty()) }
                 composable("playlist/{uid}/{kind}") { PlaylistScreen(nav, it.arguments?.getString("uid").orEmpty(), it.arguments?.getString("kind").orEmpty()) }
             }
+            }
         }
         AnimatedVisibility(
             visible = playerOpen && now.track != null,
@@ -192,6 +210,37 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
             FullPlayer(nav, onClose = { playerOpen = false })
         }
         UpdateBanner(onUpdate)
+    }
+}
+
+@Composable
+private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit) {
+    // The yellow pill slides to the chosen tab; off the tab screens (an album, say) it fades out where it was.
+    var last by remember { mutableIntStateOf(maxOf(selected, 0)) }
+    if (selected >= 0) last = selected
+    val pillAlpha by animateFloatAsState(if (selected >= 0) 1f else 0f, tween(200), label = "pill-alpha")
+    BoxWithConstraints(Modifier.fillMaxWidth().height(58.dp).glass(backdrop, 29.dp).padding(5.dp)) {
+        val w = maxWidth / tabs.size
+        val x by animateDpAsState(w * last, spring(dampingRatio = 0.72f, stiffness = 420f), label = "pill-x")
+        Box(Modifier.offset(x = x).width(w).fillMaxHeight().graphicsLayer { alpha = pillAlpha }.clip(CircleShape).background(Accent))
+        Row(Modifier.fillMaxSize()) {
+            tabs.forEachIndexed { i, tab ->
+                val on = i == selected
+                val tint by animateColorAsState(if (on) Color.Black else Color(0xFFBDBDBD), tween(200), label = "tab-tint")
+                // The chosen tab's icon hops a little.
+                val hop = remember { Animatable(0f) }
+                LaunchedEffect(on) { if (on) { hop.snapTo(1f); hop.animateTo(0f, spring(dampingRatio = 0.35f, stiffness = 380f)) } }
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
+                        .clickable(onClickLabel = tab.title, role = Role.Tab) { onSelect(i) }
+                        .semantics { contentDescription = tab.title; this.selected = on },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(ImageVector.vectorResource(tab.icon), null, tint = tint,
+                        modifier = Modifier.size(24.dp).graphicsLayer { translationY = -hop.value * 8f; scaleX = 1f + hop.value * 0.15f; scaleY = scaleX })
+                }
+            }
+        }
     }
 }
 
