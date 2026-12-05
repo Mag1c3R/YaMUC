@@ -47,10 +47,31 @@ class ServiceHost(context: Context) {
         settings.allowContentAccess = false
         addJavascriptInterface(Bridge(), "YMUCHost")
         webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? = loader.shouldInterceptRequest(r.url)
+            override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? =
+                if (r.method == "GET" && YANDEX.matches(r.url.toString())) yandex(r.url.toString()) else loader.shouldInterceptRequest(r.url)
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = true
         }
     }
+
+    /**
+     * Yandex refuses its API to pages from other origins (403), so the service page's requests for
+     * the third source's titles and album places are made here, natively, without that Origin.
+     * Only the fixed unauthenticated GETs the service may make (see core.js yandexUrl).
+     */
+    private fun yandex(url: String): WebResourceResponse = runCatching {
+        val c = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 8000; readTimeout = 8000; instanceFollowRedirects = false; useCaches = false
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            val code = c.responseCode
+            val body = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+            if (code in 300..399) json(502, ByteArray(0)) else json(code, body)
+        } finally { c.disconnect() }
+    }.getOrElse { json(502, ByteArray(0)) }
+
+    private fun json(code: Int, body: ByteArray) = WebResourceResponse("application/json", "utf-8", code,
+        if (code in 200..299) "OK" else "Error", mapOf("Access-Control-Allow-Origin" to ORIGIN), java.io.ByteArrayInputStream(body))
 
     /** op is message | get | set. */
     fun call(op: String, arg: JSONObject, reply: (String?, String?) -> Unit) {
@@ -93,5 +114,6 @@ class ServiceHost(context: Context) {
     companion object {
         private const val TAG = "YMUC"
         private const val ORIGIN = "https://appassets.androidplatform.net"
+        private val YANDEX = Regex("""^https://api\.music\.yandex\.net/(?:tracks\?track-ids=[0-9]{1,20}(?:,[0-9]{1,20}){0,99}|albums/[0-9]{1,20}/with-tracks)$""")
     }
 }
