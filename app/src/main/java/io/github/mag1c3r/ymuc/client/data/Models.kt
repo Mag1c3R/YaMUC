@@ -76,6 +76,11 @@ data class SearchResult(
     val playlists: List<Playlist> = emptyList(),
 )
 
+data class WaveBatch(val batchId: String?, val tracks: List<Track>)
+
+/** «Моя волна» settings, as Yandex names them: moodEnergy, diversity, language. */
+data class WaveSettings(val mood: String = "all", val diversity: String = "default", val language: String = "any")
+
 data class Account(val uid: String, val login: String, val name: String, val hasPlus: Boolean)
 
 val ID = Regex("^\\d{1,20}$")

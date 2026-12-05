@@ -53,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +72,8 @@ private val app get() = App.instance
 fun HomeScreen(nav: NavController) {
     val account by app.auth.account.collectAsState()
     val (chart, retry) = rememberLoad("chart") { app.restore.fixAll(app.api.chart()) }
+    val chartReady = androidx.compose.runtime.remember(chart is Load.Ready) { android.os.SystemClock.uptimeMillis() }
+    androidx.compose.runtime.CompositionLocalProvider(LocalAppearStart provides chartReady) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
         item {
             Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -88,19 +91,23 @@ fun HomeScreen(nav: NavController) {
                 QuickTile("База мода", Icons.Filled.SettingsBackupRestore, Modifier.weight(1f)) { nav.navigate("base") }
             }
         }
+        item { WaveCard() }
         if (account == null) item { LoginCard(nav) }
         item { SectionTitle("Чарт") }
         when (val c = chart) {
             is Load.Ready -> itemsIndexed(c.value.take(50), key = { _, t -> "c" + t.id }) { i, t -> TrackRow(t, nav, number = i + 1) { app.player.play(c.value, i) } }
             is Load.Failed -> item { Message(Icons.Filled.CloudOff, c.message, "Повторить", retry) }
-            Load.Loading -> item { Box(Modifier.fillMaxWidth().height(120.dp)) { LoadBox(Load.Loading, {}) {} } }
+            Load.Loading -> item { SkeletonList(6) }
         }
+    }
     }
 }
 
 @Composable
 private fun QuickTile(title: String, icon: ImageVector, modifier: Modifier, onClick: () -> Unit) {
-    Column(modifier.clip(RoundedCornerShape(14.dp)).background(Color(0xFF1C1C1C)).clickable(onClick = onClick).padding(14.dp)) {
+    val interaction = androidx.compose.runtime.remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Column(modifier.pressScale(interaction, 0.93f).clip(RoundedCornerShape(14.dp)).background(Color(0xFF1C1C1C))
+        .clickable(interaction, androidx.compose.material3.ripple(), onClick = onClick).padding(14.dp)) {
         Icon(icon, null, tint = Accent)
         Spacer(Modifier.height(10.dp))
         Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -164,7 +171,7 @@ private fun SearchResults(r: SearchResult, nav: NavController) {
         }
         if (r.tracks.isNotEmpty()) {
             item { SectionTitle("Треки") }
-            itemsIndexed(r.tracks, key = { _, t -> "t" + t.id }) { i, t -> TrackRow(t, nav) { app.player.play(r.tracks, i) } }
+            itemsIndexed(r.tracks, key = { _, t -> "t" + t.id }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(r.tracks, i) } }
         }
         if (r.albums.isNotEmpty()) {
             item { SectionTitle("Альбомы") }
@@ -204,9 +211,18 @@ private fun PlayButtons(tracks: List<Track>) {
 }
 
 @Composable
-private fun BigHeader(cover: String?, title: String, subtitle: String, round: Boolean = false, onSubtitle: (() -> Unit)? = null) {
+private fun BigHeader(cover: String?, title: String, subtitle: String, round: Boolean = false, list: androidx.compose.foundation.lazy.LazyListState? = null, onSubtitle: (() -> Unit)? = null) {
+    // The cover pops in, then drifts up, shrinks and fades as the list scrolls over it.
+    val pop = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0.85f) }
+    LaunchedEffect(Unit) { pop.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = 0.55f, stiffness = 300f)) }
     Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Cover(cover, 220.dp, radius = 12.dp, round = round)
+        Cover(cover, 220.dp, radius = 12.dp, round = round, modifier = Modifier.graphicsLayer {
+            val off = if (list != null && list.firstVisibleItemIndex == 0) list.firstVisibleItemScrollOffset.toFloat() else 0f
+            val f = (off / 700f).coerceIn(0f, 1f)
+            translationY = off * 0.45f
+            scaleX = pop.value * (1f - f * 0.25f); scaleY = scaleX
+            alpha = 1f - f * 0.9f
+        })
         Spacer(Modifier.height(14.dp))
         Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 24.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (subtitle.isNotEmpty()) Text(subtitle, color = if (onSubtitle != null) Accent else Muted,
@@ -221,9 +237,10 @@ fun AlbumScreen(nav: NavController, id: String) {
         ScreenHeader("", nav)
         LoadBox(load, retry) { album ->
             val tracks = album.tracks
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
+            val list = androidx.compose.foundation.lazy.rememberLazyListState()
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = ListPadding) {
                 item {
-                    BigHeader(album.coverUri, album.title, listOfNotNull(album.artistLine.ifEmpty { null }, album.year?.toString()).joinToString(" · "),
+                    BigHeader(album.coverUri, album.title, listOfNotNull(album.artistLine.ifEmpty { null }, album.year?.toString()).joinToString(" · "), list = list,
                         onSubtitle = album.artists.firstOrNull()?.let { a -> { nav.navigate("artist/${a.id}") } })
                 }
                 item { PlayButtons(tracks) }
@@ -242,11 +259,12 @@ fun ArtistScreen(nav: NavController, id: String) {
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("", nav)
         LoadBox(load, retry) { page ->
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
-                item { BigHeader(page.artist.coverUri, page.artist.name, "", round = true) }
+            val list = androidx.compose.foundation.lazy.rememberLazyListState()
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = ListPadding) {
+                item { BigHeader(page.artist.coverUri, page.artist.name, "", round = true, list = list) }
                 item { PlayButtons(page.popular) }
                 item { SectionTitle("Популярные треки", "Все") { nav.navigate("artist-tracks/$id") } }
-                itemsIndexed(page.popular, key = { _, t -> "p" + t.id }) { i, t -> TrackRow(t, nav) { app.player.play(page.popular, i) } }
+                itemsIndexed(page.popular, key = { _, t -> "p" + t.id }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(page.popular, i) } }
                 if (page.albums.isNotEmpty()) {
                     item { SectionTitle("Альбомы") }
                     item {
@@ -272,10 +290,11 @@ fun PlaylistScreen(nav: NavController, uid: String, kind: String) {
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("", nav)
         LoadBox(load, retry) { (p, tracks) ->
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
-                item { BigHeader(p.coverUri, p.title, p.owner.orEmpty()) }
+            val list = androidx.compose.foundation.lazy.rememberLazyListState()
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = ListPadding) {
+                item { BigHeader(p.coverUri, p.title, p.owner.orEmpty(), list = list) }
                 item { PlayButtons(tracks) }
-                itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t -> TrackRow(t, nav) { app.player.play(tracks, i) } }
+                itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(tracks, i) } }
             }
         }
     }
@@ -289,7 +308,7 @@ fun TrackListScreen(nav: NavController, title: String, load: Load<List<Track>>, 
             if (tracks.isEmpty()) Message(Icons.Filled.LibraryMusic, empty)
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
                 item { PlayButtons(tracks) }
-                itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t -> TrackRow(t, nav) { app.player.play(tracks, i) } }
+                itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(tracks, i) } }
             }
         }
     }
@@ -330,7 +349,8 @@ fun CollectionScreen(nav: NavController) {
 
 @Composable
 private fun EntryRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    val interaction = androidx.compose.runtime.remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth().pressScale(interaction, 0.97f).clickable(interaction, androidx.compose.material3.ripple(), onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF1F1F1F)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Accent) }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -360,7 +380,7 @@ fun DownloadsScreen(nav: NavController) {
         Text("${tracksWord(tracks.size)} · ${formatSize(app.downloads.totalSize())} · хранятся только в приложении", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
         LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
             item { PlayButtons(tracks) }
-            itemsIndexed(tracks, key = { _, t -> t.id }) { i, t -> TrackRow(t, nav) { app.player.play(tracks, i) } }
+            itemsIndexed(tracks, key = { _, t -> t.id }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(tracks, i) } }
         }
     }
 }
@@ -386,7 +406,7 @@ fun BaseScreen(nav: NavController) {
         LoadBox(load, retry) { tracks ->
             if (tracks.isEmpty()) Message(Icons.Filled.Search, "Ничего не найдено")
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
-                itemsIndexed(tracks, key = { _, t -> t.id }) { i, t -> TrackRow(t, nav) { app.player.play(tracks, i) } }
+                itemsIndexed(tracks, key = { _, t -> t.id }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(tracks, i) } }
             }
         }
     }

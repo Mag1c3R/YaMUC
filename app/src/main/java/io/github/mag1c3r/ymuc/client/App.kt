@@ -34,6 +34,8 @@ class App : Application() {
     lateinit var player: PlayerController; private set
     lateinit var mediaCache: SimpleCache; private set
     lateinit var cacheFactory: CacheDataSource.Factory; private set
+    lateinit var lyrics: io.github.mag1c3r.ymuc.client.data.LyricsRepo; private set
+    lateinit var equalizer: io.github.mag1c3r.ymuc.client.data.EqualizerSettings; private set
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val known = ConcurrentHashMap<String, Track>()
@@ -45,7 +47,9 @@ class App : Application() {
         instance = this
         auth = Auth(this)
         quality = io.github.mag1c3r.ymuc.client.data.QualitySettings(this)
+        equalizer = io.github.mag1c3r.ymuc.client.data.EqualizerSettings(this)
         api = Api(auth)
+        lyrics = io.github.mag1c3r.ymuc.client.data.LyricsRepo(api, api.http)
         restore = Restore(this)
         downloads = Downloads(this, api, restore)
         downloads.replaceCensored()
@@ -57,6 +61,19 @@ class App : Application() {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         player = PlayerController(this, this)
         refreshAccount()
+        // Keep the home screen widget in step with the player even when the service is not running yet.
+        scope.launch {
+            kotlinx.coroutines.flow.combine(player.state, likes) { s, l -> s to l }
+                .collect { io.github.mag1c3r.ymuc.client.player.PlayerWidget.render(this@App) }
+        }
+        // The widget's progress bar moves on its own only while music plays (its clock ticks by itself).
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(5_000)
+                if (player.state.value.playing && io.github.mag1c3r.ymuc.client.player.PlayerWidget.hasWidgets(this@App))
+                    io.github.mag1c3r.ymuc.client.player.PlayerWidget.render(this@App)
+            }
+        }
     }
 
     fun remember(t: Track) { known[t.id] = t }

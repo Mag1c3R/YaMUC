@@ -111,6 +111,9 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         val downloadQuality by app.quality.download.collectAsState()
         Line("При прослушивании", streamQuality.title + " · " + streamQuality.subtitle, "Изменить") { qualityDialog = "stream" }
         Line("Для скачивания", downloadQuality.title + " · " + downloadQuality.subtitle, "Изменить") { qualityDialog = "download" }
+        val eq by app.equalizer.state.collectAsState()
+        Line("Эквалайзер", if (eq.enabled) "Включён · " + (io.github.mag1c3r.ymuc.client.data.EqualizerSettings.PRESETS.firstOrNull { it.id == eq.preset }?.title ?: "свой") else "Выключен",
+            "Настроить") { nav.navigate("equalizer") }
 
         Group("Хранилище")
         key(tick) {
@@ -125,6 +128,7 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         }
         Line("База антицензуры", "Собрана на основе FckCensorData (Hazzz895) и FkCensorData (fcensor-data)", null) {}
         Line("Версия ${BuildConfig.VERSION_NAME}", "Обновления приходят из GitHub-релизов", "Проверить", onCheckUpdates)
+        Line("Что нового", "Изменения по версиям", "Открыть") { nav.navigate("whatsnew") }
         Line("Лицензии открытого кода", "Уведомления сторонних компонентов", "Показать") { licenses = true }
         Text("Не связан с Яндексом.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
     }
@@ -164,7 +168,8 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
             Text(
                 "Восстановление треков основано на FckCensor — Copyright (c) Hazzz895, лицензия MIT.\n\n" +
                     "Код мода основан на Yandex-Music-UnCensored (Iakovyt).\n\n" +
-                    "AndroidX, Jetpack Compose, Media3 — Apache License 2.0. OkHttp, Coil — Apache License 2.0.",
+                    "AndroidX, Jetpack Compose, Media3 — Apache License 2.0. OkHttp, Coil — Apache License 2.0.\n\n" +
+                    "Тексты песен для треков из базы — LRCLIB (lrclib.net).",
                 fontSize = 13.sp,
             )
         },

@@ -40,7 +40,15 @@ final class Updater {
     static final String ASSET = "YaMUC.apk";
     private static final long AUTO_INTERVAL = 3 * 60 * 60 * 1000L;
 
+    /** The banner in the app: a newer version, download progress, the result. */
+    interface Listener {
+        void available(Release r);
+        void progress(float fraction);
+        void finished(String error);
+    }
+
     private final Activity activity;
+    private Listener listener;
     private final SharedPreferences prefs;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -49,6 +57,20 @@ final class Updater {
     Updater(Activity activity) {
         this.activity = activity;
         this.prefs = activity.getSharedPreferences("updates", Context.MODE_PRIVATE);
+    }
+
+    void setListener(Listener l) { listener = l; }
+
+    /** The newer release found by the last check (shown at launch without waiting for GitHub). */
+    Release cached() {
+        String v = prefs.getString("latest", null);
+        if (v == null || compare(v, BuildConfig.VERSION_NAME) <= 0) return null;
+        Release r = new Release();
+        r.version = v;
+        r.url = prefs.getString("latestUrl", null);
+        r.sha256 = prefs.getString("latestSha", null);
+        r.notes = prefs.getString("latestNotes", "");
+        return r.url == null ? null : r;
     }
 
     /** manual: from the panel button, shows "up to date" and ignores the interval. */
@@ -62,7 +84,8 @@ final class Updater {
             String error = null;
             try {
                 r = latest();
-                prefs.edit().putLong("checkedAt", now).apply();
+                prefs.edit().putLong("checkedAt", now).putString("latest", r.version).putString("latestUrl", r.url)
+                        .putString("latestSha", r.sha256).putString("latestNotes", r.notes).apply();
             } catch (Exception e) {
                 error = e.getMessage();
                 Log.w(TAG, "update check", e);
@@ -113,8 +136,8 @@ final class Updater {
     }
 
     private void offer(Release r) {
-        String notes = r.notes.replaceAll("(?m)^#+\\s*", "").trim();
-        if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
+        if (listener != null) { listener.available(r); return; }
+        String notes = notes(r);
         new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Доступна версия " + r.version)
                 .setMessage("Сейчас установлена " + BuildConfig.VERSION_NAME + "." + (notes.isEmpty() ? "" : "\n\n" + notes))
@@ -123,9 +146,16 @@ final class Updater {
                 .show();
     }
 
-    private void download(Release r) {
+    /** Release notes as plain text, short enough for the banner. */
+    static String notes(Release r) {
+        String notes = r.notes == null ? "" : r.notes.replaceAll("(?m)^#+\\s*", "").replaceAll("\\*\\*", "").trim();
+        return notes.length() > 600 ? notes.substring(0, 600) + "…" : notes;
+    }
+
+    void download(Release r) {
         if (Build.VERSION.SDK_INT >= 26 && !activity.getPackageManager().canRequestPackageInstalls()) {
             toast("Разреши установку из этого приложения, вернись и нажми «Обновить» ещё раз");
+            if (listener != null) listener.finished("permission");
             prefs.edit().putLong("checkedAt", 0).apply(); // check again on return
             try {
                 activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
@@ -140,7 +170,7 @@ final class Updater {
                 f.delete();
         }
         busy = true;
-        toast("Скачиваем обновление " + r.version + "…");
+        if (listener == null) toast("Скачиваем обновление " + r.version + "…");
         io.execute(() -> {
             String error = null;
             try {
@@ -152,6 +182,7 @@ final class Updater {
             String err = error;
             main.post(() -> {
                 busy = false;
+                if (listener != null) listener.finished(err);
                 if (err != null) toast("Обновление не установлено: " + err);
             });
         });
@@ -189,6 +220,10 @@ final class Updater {
                         if (total > 200L * 1024 * 1024) throw new IllegalStateException("файл слишком большой");
                         md.update(buf, 0, n);
                         out.write(buf, 0, n);
+                        if (length > 0 && listener != null) {
+                            float f = (float) total / length;
+                            main.post(() -> { if (listener != null) listener.progress(f); });
+                        }
                     }
                     session.fsync(out);
                 }

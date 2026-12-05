@@ -58,6 +58,11 @@ import io.github.mag1c3r.ymuc.client.ui.ArtistTracksScreen
 import io.github.mag1c3r.ymuc.client.ui.BaseScreen
 import io.github.mag1c3r.ymuc.client.ui.CollectionScreen
 import io.github.mag1c3r.ymuc.client.ui.DownloadsScreen
+import io.github.mag1c3r.ymuc.client.ui.EqualizerScreen
+import io.github.mag1c3r.ymuc.client.ui.UpdateBanner
+import io.github.mag1c3r.ymuc.client.ui.UpdateBus
+import io.github.mag1c3r.ymuc.client.ui.UpdateOffer
+import androidx.compose.ui.graphics.graphicsLayer
 import io.github.mag1c3r.ymuc.client.ui.FullPlayer
 import io.github.mag1c3r.ymuc.client.ui.HomeScreen
 import io.github.mag1c3r.ymuc.client.ui.LikesScreen
@@ -80,7 +85,24 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        setContent { MaterialTheme(colorScheme = AppColors) { Root(onCheckUpdates = { updater.check(true) }) } }
+        var pending: Updater.Release? = null
+        val listener = object : Updater.Listener {
+            override fun available(r: Updater.Release) {
+                pending = r
+                UpdateBus.progress.value = null
+                UpdateBus.offer.value = UpdateOffer(r.version, BuildConfig.VERSION_NAME, Updater.notes(r))
+            }
+            override fun progress(fraction: Float) { UpdateBus.progress.value = fraction }
+            override fun finished(error: String?) { UpdateBus.progress.value = if (error == null) 1f else null }
+        }
+        updater.setListener(listener)
+        // The banner shows at once when an earlier check already found a newer version.
+        updater.cached()?.let { if (UpdateBus.offer.value == null) listener.available(it) }
+        setContent {
+            MaterialTheme(colorScheme = AppColors) {
+                Root(onCheckUpdates = { updater.check(true) }, onUpdate = { pending?.let { UpdateBus.progress.value = 0f; updater.download(it) } })
+            }
+        }
         updater.check(false)
     }
 }
@@ -89,7 +111,7 @@ private data class Tab(val route: String, val title: String, val icon: ImageVect
 private val tabs = listOf(Tab("home", "Главная", Icons.Filled.Home), Tab("search", "Поиск", Icons.Filled.Search), Tab("collection", "Коллекция", Icons.Filled.LibraryMusic))
 
 @Composable
-private fun Root(onCheckUpdates: () -> Unit) {
+private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     val app = App.instance
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
@@ -116,7 +138,12 @@ private fun Root(onCheckUpdates: () -> Unit) {
                                         launchSingleTop = true; restoreState = true
                                     }
                                 },
-                                icon = { Icon(tab.icon, null) }, label = { Text(tab.title) },
+                                icon = {
+                                    // The chosen tab's icon hops a little.
+                                    val hop = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
+                                    LaunchedEffect(selected) { if (selected) { hop.snapTo(1f); hop.animateTo(0f, spring(dampingRatio = 0.35f, stiffness = 380f)) } }
+                                    Icon(tab.icon, null, modifier = Modifier.graphicsLayer { translationY = -hop.value * 10f; scaleX = 1f + hop.value * 0.15f; scaleY = scaleX })
+                                }, label = { Text(tab.title) },
                                 colors = NavigationBarItemDefaults.colors(selectedIconColor = Color.Black, indicatorColor = Accent,
                                     selectedTextColor = Accent, unselectedIconColor = Muted, unselectedTextColor = Muted),
                             )
@@ -139,6 +166,8 @@ private fun Root(onCheckUpdates: () -> Unit) {
                 composable("downloads") { DownloadsScreen(nav) }
                 composable("base") { BaseScreen(nav) }
                 composable("settings") { SettingsScreen(nav, onCheckUpdates) }
+                composable("equalizer") { EqualizerScreen(nav) }
+                composable("whatsnew") { io.github.mag1c3r.ymuc.client.ui.WhatsNewScreen(nav) }
                 composable("login") { LoginScreen(nav) }
                 composable("album/{id}") { AlbumScreen(nav, it.arguments?.getString("id").orEmpty()) }
                 composable("artist/{id}") { ArtistScreen(nav, it.arguments?.getString("id").orEmpty()) }
@@ -153,6 +182,7 @@ private fun Root(onCheckUpdates: () -> Unit) {
         ) {
             FullPlayer(nav, onClose = { playerOpen = false })
         }
+        UpdateBanner(onUpdate)
     }
 }
 

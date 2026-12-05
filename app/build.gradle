@@ -68,3 +68,22 @@ dependencies {
     implementation 'androidx.webkit:webkit:1.12.1'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
 }
+
+// The changelog ships inside the app for the «Что нового» screen in settings.
+abstract class CopyChangelog extends DefaultTask {
+    @InputFile abstract RegularFileProperty getSource()
+    @OutputDirectory abstract DirectoryProperty getOutputDir()
+    @TaskAction void run() {
+        def dir = outputDir.get().asFile
+        dir.mkdirs()
+        new File(dir, 'CHANGELOG.md').bytes = source.get().asFile.bytes
+    }
+}
+def copyChangelog = tasks.register('copyChangelog', CopyChangelog) {
+    source = rootProject.file('CHANGELOG.md')
+}
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(copyChangelog) { it.outputDir }
+    }
+}

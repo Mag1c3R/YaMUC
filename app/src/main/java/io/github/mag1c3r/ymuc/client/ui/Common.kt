@@ -1,6 +1,8 @@
 package io.github.mag1c3r.ymuc.client.ui
 
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -100,12 +103,20 @@ fun <T> rememberLoad(vararg keys: Any?, block: suspend () -> T): Pair<Load<T>, (
     return state to { attempt++ }
 }
 
+/** Shimmering placeholders while loading; the loaded list fades in and its rows rise one after another. */
 @Composable
 fun <T> LoadBox(load: Load<T>, retry: () -> Unit, content: @Composable (T) -> Unit) {
-    when (load) {
-        is Load.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
-        is Load.Failed -> Message(Icons.Filled.ErrorOutline, load.message, "Повторить", retry)
-        is Load.Ready -> content(load.value)
+    androidx.compose.animation.AnimatedContent(load, contentKey = { it::class }, label = "load",
+        transitionSpec = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(260)) togetherWith androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(140)) },
+    ) { l ->
+        when (l) {
+            is Load.Loading -> SkeletonList()
+            is Load.Failed -> Message(Icons.Filled.ErrorOutline, l.message, "Повторить", retry)
+            is Load.Ready -> {
+                val start = remember { android.os.SystemClock.uptimeMillis() }
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppearStart provides start) { content(l.value) }
+            }
+        }
     }
 }
 
@@ -149,7 +160,7 @@ fun SectionTitle(text: String, action: String? = null, onAction: () -> Unit = {}
 
 /** One track: tap plays the list from it, ⋮ opens download / like / album / artist. */
 @Composable
-fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: Boolean = true, onPlay: () -> Unit) {
+fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: Boolean = true, index: Int = (number ?: 1) - 1, onPlay: () -> Unit) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
@@ -158,8 +169,11 @@ fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: B
     val downloaded = downloads.any { it.id == track.id }
     val dl = states[track.id]
     val alpha = if (track.playable) 1f else 0.4f
+    val interaction = remember { MutableInteractionSource() }
+    val highlight by androidx.compose.animation.animateColorAsState(if (current) Accent.copy(alpha = 0.07f) else Color.Transparent, label = "row-bg")
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = track.playable, onClick = onPlay).padding(horizontal = 16.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().appear(index).pressScale(interaction, 0.98f).background(highlight)
+            .clickable(interaction, androidx.compose.material3.ripple(), enabled = track.playable, onClick = onPlay).padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (number != null) Box(Modifier.width(28.dp)) {
@@ -179,7 +193,8 @@ fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: B
             Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(track.fullTitle, color = (if (current) Accent else Color.White).copy(alpha = alpha), fontWeight = FontWeight.Medium,
+            val titleColor by androidx.compose.animation.animateColorAsState((if (current) Accent else Color.White).copy(alpha = alpha), label = "row-title")
+            Text(track.fullTitle, color = titleColor, fontWeight = FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (track.explicit) {
@@ -188,6 +203,7 @@ fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: B
                     Spacer(Modifier.width(5.dp))
                 }
                 if (downloaded) { Icon(Icons.Filled.DownloadDone, "Скачан", tint = Accent, modifier = Modifier.size(14.dp)); Spacer(Modifier.width(4.dp)) }
+                if (track.inBase) { UncensoredMark(); Spacer(Modifier.width(5.dp)) }
                 Text(track.artistLine, color = Muted.copy(alpha = alpha), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -214,6 +230,8 @@ fun TrackMenu(track: Track, nav: NavController) {
             if (track.playable) {
                 DropdownMenuItem(text = { Text("Играть следующим") }, leadingIcon = { Icon(Icons.Filled.QueueMusic, null) },
                     onClick = { open = false; app.player.playNext(track) })
+                DropdownMenuItem(text = { Text("Добавить в очередь") }, leadingIcon = { Icon(Icons.Filled.PlaylistAdd, null) },
+                    onClick = { open = false; app.player.addToQueue(track) })
                 if (downloaded) DropdownMenuItem(text = { Text("Удалить из скачанных") }, leadingIcon = { Icon(Icons.Filled.Delete, null) },
                     onClick = { open = false; app.downloads.remove(track.id) })
                 else DropdownMenuItem(text = { Text("Скачать") }, leadingIcon = { Icon(Icons.Filled.Download, null) },
@@ -239,7 +257,8 @@ fun TrackMenu(track: Track, nav: NavController) {
 
 @Composable
 fun Tile(title: String, subtitle: String?, cover: String?, size: Dp = 140.dp, round: Boolean = false, onClick: () -> Unit) {
-    Column(Modifier.width(size).clickable(onClick = onClick).padding(bottom = 4.dp)) {
+    val interaction = remember { MutableInteractionSource() }
+    Column(Modifier.width(size).pressScale(interaction, 0.94f).clickable(interaction, null, onClick = onClick).padding(bottom = 4.dp)) {
         Cover(cover, size, radius = 10.dp, round = round, fallback = if (round) Icons.Filled.Person else Icons.Filled.Album)
         Spacer(Modifier.height(6.dp))
         Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -284,4 +303,12 @@ fun EqualizerBars(playing: Boolean, modifier: Modifier = Modifier, color: Color 
             Box(Modifier.weight(1f).fillMaxHeight(rest + (h.value - rest) * calm).clip(RoundedCornerShape(1.dp)).background(color))
         }
     }
+}
+
+
+/** A small «без цензуры» mark on tracks the mod plays from its base. */
+@Composable
+fun UncensoredMark() {
+    Text("UNC", fontSize = 8.sp, color = Color.Black, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp,
+        modifier = Modifier.clip(RoundedCornerShape(3.dp)).background(Accent).padding(horizontal = 3.dp, vertical = 0.dp))
 }

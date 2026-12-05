@@ -106,6 +106,10 @@ class Restore(context: Context) {
 
     fun inBase(id: String) = enabled && id in ids
 
+    /** A few random base track IDs (for «Моя волна» without cens.), skipping [exclude]. */
+    fun randomBaseIds(n: Int, exclude: Set<String>): List<String> =
+        if (!enabled) emptyList() else ids.toList().shuffled().asSequence().filter { it !in exclude }.take(n).toList()
+
     /** Waits (briefly) for the catalogue, so a track played right after launch still gets the base's audio. */
     suspend fun ready(timeoutMs: Long = 8_000) {
         kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { state.first { it.loaded } }

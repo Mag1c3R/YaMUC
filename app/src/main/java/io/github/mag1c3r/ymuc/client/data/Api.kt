@@ -3,14 +3,18 @@ package io.github.mag1c3r.ymuc.client.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class ApiException(message: String, val code: Int = 0) : IOException(message)
 
@@ -48,6 +52,9 @@ class Api(private val auth: Auth) {
 
     suspend fun post(path: String, form: Map<String, String>): JSONObject =
         call(request(path).post(FormBody.Builder().apply { form.forEach { (k, v) -> add(k, v) } }.build()).build())
+
+    suspend fun postJson(path: String, body: JSONObject): JSONObject =
+        call(request(path).post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build())
 
     // ---- Account ----------------------------------------------------------------------------
     suspend fun account(): Account {
@@ -124,6 +131,49 @@ class Api(private val auth: Auth) {
         return p to (full + tracks(missing))
     }
 
+    suspend fun setDisliked(uid: String, trackId: String, disliked: Boolean) {
+        post("users/$uid/dislikes/tracks/" + (if (disliked) "add-multiple" else "remove"), mapOf("track-ids" to trackId))
+    }
+
+    // ---- Моя волна (rotor) --------------------------------------------------------------------
+    /** The next tracks of [station]; [queue] is the track playing now, so Yandex continues from it. */
+    suspend fun waveTracks(station: String, queue: String?): WaveBatch {
+        val r = get("rotor/station/$station/tracks?settings2=true" + (queue?.let { "&queue=${enc(it)}" } ?: "")).getJSONObject("result")
+        return WaveBatch(r.optString("batchId").ifEmpty { null },
+            r.optJSONArray("sequence").objects().mapNotNull { it.optJSONObject("track")?.let(::parseTrack) })
+    }
+
+    /** What the listener did: radioStarted, trackStarted, trackFinished or skip. Yandex tunes the wave by it. */
+    suspend fun waveFeedback(station: String, type: String, batchId: String?, trackId: String? = null, playedSeconds: Double? = null) {
+        val body = JSONObject().put("type", type).put("timestamp", System.currentTimeMillis() / 1000.0).put("from", "ymuc")
+        trackId?.let { body.put("trackId", it) }
+        playedSeconds?.let { body.put("totalPlayedSeconds", it) }
+        postJson("rotor/station/$station/feedback" + (batchId?.let { "?batch-id=${enc(it)}" } ?: ""), body)
+    }
+
+    suspend fun waveSettings(station: String): WaveSettings {
+        val s = get("rotor/station/$station/info").optJSONArray("result").objects().firstOrNull()?.optJSONObject("settings2")
+            ?: return WaveSettings()
+        return WaveSettings(s.optString("moodEnergy", "all"), s.optString("diversity", "default"), s.optString("language", "any"))
+    }
+
+    suspend fun setWaveSettings(station: String, s: WaveSettings) {
+        postJson("rotor/station/$station/settings3", JSONObject().put("moodEnergy", s.mood).put("diversity", s.diversity)
+            .put("language", s.language).put("type", "rotor"))
+    }
+
+    // ---- Lyrics ---------------------------------------------------------------------------------
+    /** Yandex's lyrics as LRC (with timings) or plain text; null when it has none. */
+    suspend fun lyrics(trackId: String, synced: Boolean): String? = withContext(Dispatchers.IO) {
+        val ts = System.currentTimeMillis() / 1000
+        val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(LYRICS_KEY.toByteArray(), "HmacSHA256")) }
+        val sign = android.util.Base64.encodeToString(mac.doFinal("$trackId$ts".toByteArray()), android.util.Base64.NO_WRAP)
+        val r = try { get("tracks/$trackId/lyrics?format=${if (synced) "LRC" else "TEXT"}&timeStamp=$ts&sign=${enc(sign)}") }
+            catch (e: ApiException) { if (e.code == 404 || e.code == 400) return@withContext null else throw e }
+        val url = r.optJSONObject("result")?.optString("downloadUrl")?.takeIf { it.startsWith("https://") } ?: return@withContext null
+        http.newCall(Request.Builder().url(url).build()).execute().use { if (it.isSuccessful) it.body?.string() else null }?.takeIf { it.isNotBlank() }
+    }
+
     // ---- Audio --------------------------------------------------------------------------------
     /** The best MP3 Yandex gives this account, through the signed storage link its apps use. */
     /** The stream for [trackId] at the best bitrate up to [maxKbps] (the lowest one if all are higher). */
@@ -145,6 +195,8 @@ class Api(private val auth: Auth) {
         const val BASE = "https://api.music.yandex.net/"
         const val CLIENT = "YandexMusicAndroid/24023621"
         private const val SALT = "XGRlBW9FXlekgbPrRHuSiA"
+        /** Key the Yandex Music apps sign lyrics requests with. */
+        private const val LYRICS_KEY = "p93jhgh689SBReK6ghtw62"
 
         private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
         private fun md5(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }

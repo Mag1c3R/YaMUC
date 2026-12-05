@@ -56,6 +56,9 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Lyrics
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -83,6 +86,13 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -175,10 +185,12 @@ fun LikeButton(track: Track, iconSize: Dp = 26.dp) {
     if (account == null) return
     val liked = track.id in likes
     val pop = remember { Animatable(1f) }
+    val burst = rememberBurst()
     val scope = rememberCoroutineScope()
-    PressButton(onClick = {
+    PressButton(modifier = Modifier.burstRing(burst, Accent), onClick = {
         app.setLiked(track, !liked)
         scope.launch { pop.snapTo(if (liked) 0.8f else 1.35f); pop.animateTo(1f, spring(dampingRatio = 0.35f, stiffness = 500f)) }
+        if (!liked) scope.launch { burst.fire() }
     }) {
         AnimatedContent(liked, transitionSpec = { (scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.4f) + fadeOut()) }, label = "like") { l ->
             Icon(if (l) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, "Мне нравится", tint = if (l) Accent else Color.White,
@@ -278,7 +290,10 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
     val tint = rememberCoverTint(track.coverUri)
     val density = LocalDensity.current
     var dragY by remember { mutableFloatStateOf(0f) }
-    BackHandler(onBack = onClose)
+    var lyricsOpen by rememberSaveable { mutableStateOf(false) }
+    var queueOpen by remember { mutableStateOf(false) }
+    val wave by app.player.wave.active.collectAsState()
+    BackHandler(onBack = { if (lyricsOpen) lyricsOpen = false else onClose() })
 
     CompositionLocalProvider(LocalContentColor provides Color.White) {
         BoxWithConstraints(
@@ -301,60 +316,89 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                 )
                 .clickable(enabled = false) {},
         ) {
-            val coverWidth = with(density) { (maxWidth - 48.dp).toPx() }
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     PressButton(onClick = onClose) { Icon(Icons.Filled.KeyboardArrowDown, "Свернуть", modifier = Modifier.size(32.dp)) }
                     Spacer(Modifier.weight(1f))
-                    Box(Modifier.width(36.dp).height(4.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f)))
+                    AnimatedContent(wave, transitionSpec = { (fadeIn(tween(250)) + scaleIn(initialScale = 0.8f)) togetherWith fadeOut(tween(150)) }, label = "player-top") { w ->
+                        if (w) Row(verticalAlignment = Alignment.CenterVertically) {
+                            EqualizerBars(now.playing, Modifier.size(14.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Моя волна", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        } else Box(Modifier.width(36.dp).height(4.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f)))
+                    }
                     Spacer(Modifier.weight(1f))
                     Spacer(Modifier.size(48.dp))
                 }
-                Spacer(Modifier.weight(0.4f))
 
-                // Cover: shrinks when paused, swipes left/right to change track.
-                val coverScale by animateFloatAsState(if (now.playing || now.buffering) 1f else 0.86f, Bouncy, label = "cover-scale")
-                var coverX by remember { mutableFloatStateOf(0f) }
-                Box(
-                    Modifier.fillMaxWidth().aspectRatio(1f)
-                        .draggable(
-                            orientation = Orientation.Horizontal,
-                            state = rememberDraggableState { coverX += it },
-                            onDragStopped = { velocity ->
-                                val t = coverWidth / 4
-                                when {
-                                    (coverX < -t || velocity < -1800f) && now.hasNext -> app.player.next()
-                                    coverX > t || velocity > 1800f -> app.player.previous()
+                // The middle: the cover (shrinks when paused, swipes to change track) or the lyrics.
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    AnimatedContent(lyricsOpen, transitionSpec = {
+                        (fadeIn(tween(320, 100)) + scaleIn(tween(320, 100), initialScale = 0.9f)) togetherWith (fadeOut(tween(160)) + scaleOut(tween(220), targetScale = 0.9f))
+                    }, label = "middle", modifier = Modifier.fillMaxSize()) { lyr ->
+                        if (lyr) LyricsView(track, Modifier.fillMaxSize().padding(top = 4.dp))
+                        else BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            val side = if (maxWidth < maxHeight) maxWidth else maxHeight
+                            val coverWidth = with(density) { side.toPx() }
+                            val coverScale by animateFloatAsState(if (now.playing || now.buffering) 1f else 0.86f, Bouncy, label = "cover-scale")
+                            // A soft glow of the cover's colour breathes behind it while music plays.
+                            val breath by rememberInfiniteTransition(label = "glow").animateFloat(0.92f, 1.06f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "breath")
+                            val glow by animateFloatAsState(if (now.playing) 1f else 0f, tween(600), label = "glow-on")
+                            Box(Modifier.size(side).graphicsLayer { scaleX = breath; scaleY = breath; alpha = glow }
+                                .background(Brush.radialGradient(listOf(lerp(tint, Accent, 0.25f).copy(alpha = 0.55f), Color.Transparent))))
+                            var coverX by remember { mutableFloatStateOf(0f) }
+                            Box(
+                                Modifier.size(side)
+                                    .draggable(
+                                        orientation = Orientation.Horizontal,
+                                        state = rememberDraggableState { coverX += it },
+                                        onDragStopped = { velocity ->
+                                            val t = coverWidth / 4
+                                            when {
+                                                (coverX < -t || velocity < -1800f) && now.hasNext -> app.player.next()
+                                                coverX > t || velocity > 1800f -> app.player.previous()
+                                            }
+                                            animate(coverX, 0f, animationSpec = spring(dampingRatio = 0.8f)) { v, _ -> coverX = v }
+                                        },
+                                    )
+                                    .graphicsLayer {
+                                        scaleX = coverScale; scaleY = coverScale
+                                        translationX = coverX
+                                        rotationZ = coverX / coverWidth * 6f
+                                    },
+                            ) {
+                                AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "cover", modifier = Modifier.fillMaxSize()) { t ->
+                                    Box(Modifier.fillMaxSize().shadow(24.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black, spotColor = Color.Black)) {
+                                        Cover(t.coverUri, 600.dp, radius = 16.dp, modifier = Modifier.fillMaxSize())
+                                    }
                                 }
-                                animate(coverX, 0f, animationSpec = spring(dampingRatio = 0.8f)) { v, _ -> coverX = v }
-                            },
-                        )
-                        .graphicsLayer {
-                            scaleX = coverScale; scaleY = coverScale
-                            translationX = coverX
-                            rotationZ = coverX / coverWidth * 6f
-                        },
-                ) {
-                    AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "cover", modifier = Modifier.fillMaxSize()) { t ->
-                        Box(Modifier.fillMaxSize().shadow(24.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black, spotColor = Color.Black)) {
-                            Cover(t.coverUri, 600.dp, radius = 16.dp, modifier = Modifier.fillMaxSize())
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(20.dp))
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    AnimatedVisibility(lyricsOpen, enter = expandHorizontally() + fadeIn(), exit = shrinkHorizontally() + fadeOut()) {
+                        Row { Cover(track.coverUri, 52.dp, radius = 8.dp); Spacer(Modifier.width(12.dp)) }
+                    }
                     AnimatedContent(track, transitionSpec = {
                         (fadeIn(tween(250, 80)) + slideInVertically(tween(250, 80)) { it / 3 }) togetherWith fadeOut(tween(120))
                     }, contentKey = { it.id }, label = "title", modifier = Modifier.weight(1f)) { t ->
                         Column {
                             Text(t.fullTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                                 modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 2000))
-                            Text(t.artistLine, color = Color.White.copy(alpha = 0.6f), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.clickable(enabled = t.artists.firstOrNull()?.id?.isNotEmpty() == true) {
-                                    onClose(); nav.navigate("artist/${t.artists.first().id}")
-                                })
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (t.inBase) { UncensoredMark(); Spacer(Modifier.width(6.dp)) }
+                                Text(t.artistLine, color = Color.White.copy(alpha = 0.6f), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable(enabled = t.artists.firstOrNull()?.id?.isNotEmpty() == true) {
+                                        onClose(); nav.navigate("artist/${t.artists.first().id}")
+                                    })
+                            }
                         }
+                    }
+                    AnimatedVisibility(wave, enter = fadeIn() + scaleIn(initialScale = 0.5f), exit = fadeOut() + scaleOut(targetScale = 0.5f)) {
+                        PressButton(onClick = { app.player.dislike(track) }) { Icon(Icons.Filled.ThumbDown, "Не нравится", modifier = Modifier.size(22.dp)) }
                     }
                     val downloaded = downloads.any { it.id == track.id }
                     PressButton(onClick = { if (downloaded) app.downloads.remove(track.id) else app.downloads.download(track) }) {
@@ -408,9 +452,31 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                         now.repeat != Player.REPEAT_MODE_OFF,
                     ) { app.player.cycleRepeat() }
                 }
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    ActionPill(Icons.Filled.Lyrics, "Текст", lyricsOpen) { lyricsOpen = !lyricsOpen }
+                    ActionPill(Icons.Filled.QueueMusic, "Очередь", false) { queueOpen = true }
+                }
             }
         }
+    }
+    if (queueOpen) QueueSheet { queueOpen = false }
+}
+
+/** A labelled button under the player controls; lights up yellow while its mode is on. */
+@Composable
+private fun ActionPill(icon: ImageVector, label: String, active: Boolean, onClick: () -> Unit) {
+    val bg by animateColorAsState(if (active) Accent else Color.White.copy(alpha = 0.08f), tween(220), label = "pill-bg")
+    val fg by animateColorAsState(if (active) Color.Black else Color.White, tween(220), label = "pill-fg")
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        Modifier.pressScale(interaction, 0.9f).clip(CircleShape).background(bg).clickable(interaction, ripple(), onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = fg, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 
