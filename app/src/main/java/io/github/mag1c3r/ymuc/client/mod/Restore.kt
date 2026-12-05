@@ -66,6 +66,7 @@ class Restore(context: Context) {
     @Volatile private var ids: Set<String> = emptySet()
     @Volatile private var titles: Map<String, String> = emptyMap()
     @Volatile private var names: Map<String, String> = emptyMap()
+    @Volatile private var covers: Map<String, String> = emptyMap()
     @Volatile private var durations: Map<String, Long> = emptyMap()
     @Volatile private var albumVolumes: Map<String, List<List<String>>> = emptyMap()
     @Volatile private var artistInsertions: Map<String, List<Pair<String, Int>>> = emptyMap()
@@ -153,6 +154,8 @@ class Restore(context: Context) {
         ids = if (!enabled) emptySet() else fresh.ifEmpty { ids }
         val m = r.optJSONObject("meta") ?: JSONObject()
         titles = m.optJSONObject("tracks").entries().mapNotNull { (k, v) -> (v as? JSONObject)?.optString("title")?.takeIf { it.isNotEmpty() }?.let { k to it } }.toMap()
+        // Yandex gives a hidden track no cover; the base has its album's.
+        covers = m.optJSONObject("tracks").entries().mapNotNull { (k, v) -> (v as? JSONObject)?.optString("coverUri")?.takeIf { COVER.matches(it) }?.let { k to it } }.toMap()
         names = m.optJSONObject("names").entries().mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap()
         durations = m.optJSONObject("durations").entries().mapNotNull { (k, v) -> (v as? Number)?.toLong()?.let { k to it } }.toMap()
         albumVolumes = m.optJSONObject("albums").entries().mapNotNull { (k, v) ->
@@ -193,7 +196,9 @@ class Restore(context: Context) {
         val title = own ?: names[t.id]?.takeIf { fitsMask(t.title, it) } ?: t.title
         val base = t.id in ids
         val duration = if (t.durationMs > 0) t.durationMs else durations[t.id] ?: 0
-        return if (title == t.title && base == t.inBase && duration == t.durationMs) t else t.copy(title = title, inBase = base, durationMs = duration)
+        val cover = t.coverUri ?: covers[t.id]
+        return if (title == t.title && base == t.inBase && duration == t.durationMs && cover == t.coverUri) t
+        else t.copy(title = title, inBase = base, durationMs = duration, coverUri = cover)
     }
 
     fun fixAll(list: List<Track>) = list.map(::fix)
@@ -216,7 +221,7 @@ class Restore(context: Context) {
                 if (list.any { it.id == tid }) return@forEachIndexed
                 var at = 0
                 for (j in ii - 1 downTo 0) { val k = list.indexOfFirst { it.id == vol[j] }; if (k >= 0) { at = k + 1; break } }
-                list.add(at, fix(t.copy(albumId = t.albumId ?: album.id)))
+                list.add(at, fix(t.copy(albumId = t.albumId ?: album.id, coverUri = t.coverUri ?: album.coverUri)))
             }
         }
         return fixed.copy(volumes = volumes, trackCount = volumes.sumOf { it.size })
@@ -318,6 +323,8 @@ class Restore(context: Context) {
             override fun read(b: ByteArray, off: Int, len: Int): Int = this@asStream.read(b, off, len).let { if (it == C.RESULT_END_OF_INPUT) -1 else it }
             override fun read(): Int { val one = ByteArray(1); var n: Int; do { n = read(one, 0, 1) } while (n == 0); return if (n < 0) -1 else one[0].toInt() and 0xFF }
         }
+        // Yandex's image CDN only, as in the mod's core.js.
+        val COVER = Regex("^avatars\\.yandex\\.net/get-music-content/[0-9]{1,12}/[A-Za-z0-9._-]{1,120}/%%$")
         fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { optString(it) }
         fun JSONObject?.entries(): List<Pair<String, Any?>> = if (this == null) emptyList() else keys().asSequence().map { it to opt(it) }.toList()
     }
