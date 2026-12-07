@@ -131,7 +131,6 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         Line("Обратная связь", "Telegram @Mag1c3R", "Написать") {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Mag1c3R")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
-        Line("База антицензуры", "Собрана на основе FckCensorData (Hazzz895) и FkCensorData (fcensor-data)", null) {}
         Line("Версия ${BuildConfig.VERSION_NAME}", "Обновления приходят из GitHub-релизов", "Проверить", onCheckUpdates)
         Line("Что нового", "Изменения по версиям", "Открыть") { nav.navigate("whatsnew") }
         Line("Лицензии открытого кода", "Уведомления сторонних компонентов", "Показать") { licenses = true }
@@ -193,7 +192,9 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         text = {
             Text(
                 "Восстановление треков основано на FckCensor — Copyright (c) Hazzz895, лицензия MIT.\n\n" +
+                    "База антицензуры собрана на основе FckCensorData (Hazzz895) и FkCensorData (fcensor-data).\n\n" +
                     "AndroidX, Jetpack Compose, Media3 — Apache License 2.0. OkHttp, Coil — Apache License 2.0.\n\n" +
+                    "Голос в треках для автомикса слышит YAMNet (Google) на LiteRT — Apache License 2.0.\n\n" +
                     "Тексты песен для треков из базы — LRCLIB (lrclib.net).",
                 fontSize = 13.sp,
             )

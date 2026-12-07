@@ -233,31 +233,89 @@ class Mixer(
         drop = drop.coerceAtLeast(first)
         val intro = drop - first
         val quietIntro = intro > 2000 && (inn?.introDb ?: 0.0) <= -9.0
-        val style: Style
-        val start: Long; val inAt: Long; val end: Long
-        if (aligned) {
-            val leadBars = (intro / (bar * rate)).toInt().coerceIn(4, 8)
-            style = Style.BLEND
-            start = (swap - leadBars * bar).coerceAtLeast(earliest); inAt = start
-            end = minOf(swap + 4 * bar, duration - 300)
-        } else {
-            style = Style.ECHO
-            // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
-            start = when {
-                quietIntro -> (swap - (intro / bar).coerceIn(if (matched) 4 else 1, 8) * bar).coerceAtLeast(earliest)
-                matched -> (swap - 8 * bar).coerceAtLeast(earliest)
-                else -> swap - bar
+        // A layout: where the mix starts, where the next track comes in, where it ends, and where it is cued.
+        data class Layout(val style: Style, val start: Long, val inAt: Long, val end: Long, val nextStart: Long)
+        fun layout(style: Style, lead: Double, tail: Double, under: Boolean): Layout {
+            val start: Long; val inAt: Long; val end: Long
+            if (style == Style.BLEND) {
+                start = (swap - (lead * bar).toLong()).coerceAtLeast(earliest); inAt = start
+                end = minOf(swap + (tail * bar).toLong(), duration - 300)
+            } else {
+                // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
+                start = when {
+                    under -> (swap - (intro / bar).coerceIn(if (matched) 4 else 1, 8) * bar).coerceAtLeast(earliest)
+                    matched -> (swap - 8 * bar).coerceAtLeast(earliest)
+                    else -> swap - bar
+                }
+                // Without an intro under it the next track starts right on the swap (a moment early, silent, to be running).
+                inAt = if (under) start else swap - 300
+                end = minOf(swap + 2500, duration - 300)
             }
-            // Without an intro under it the next track starts right on the swap (a moment early, silent, to be running).
-            inAt = if (quietIntro) start else swap - 300
-            end = minOf(swap + 2500, duration - 300)
+            // Cue the next track so that its drop lands on the swap; with no room before it, whole bars later.
+            var nextStart = drop - ((swap - inAt) * rate).toLong()
+            if (nextStart < 0) {
+                val nbar = inn?.beatMs?.takeIf { it > 0 }?.let { (it * 4).toLong() } ?: (bar * rate).toLong()
+                nextStart = if (aligned) nextStart + ((-nextStart + nbar - 1) / nbar) * nbar else 0
+            }
+            return Layout(style, start, inAt, end, nextStart)
         }
-        // Cue the next track so that its drop lands on the swap; with no room before it, whole bars later.
-        var nextStart = drop - ((swap - inAt) * rate).toLong()
-        if (nextStart < 0) {
-            val nbar = inn?.beatMs?.takeIf { it > 0 }?.let { (it * 4).toLong() } ?: (bar * rate).toLong()
-            nextStart = if (aligned) nextStart + ((-nextStart + nbar - 1) / nbar) * nbar else 0
+        // Where the next track is when this one is at [p] (its drop is on the swap).
+        fun inTime(l: Layout, p: Long): Double = if (p < swap) l.nextStart + (p - l.inAt) * rate.toDouble() else (drop + (p - swap)).toDouble()
+        // How long both voices sound together before and after the swap, ms. After an echo's swap only its echo is left.
+        fun voices(l: Layout): Pair<Long, Long> {
+            if (out == null || inn == null || out.voice.isEmpty() || inn.voice.isEmpty()) return 0L to 0L
+            var before = 0L; var after = 0L
+            var p = maxOf(l.inAt, l.start)
+            val until = if (l.style == Style.ECHO) swap else l.end
+            while (p < until) {
+                if (out.voiced(p.toDouble()) && inn.voiced(inTime(l, p))) { if (p < swap) before += 500 else after += 500 }
+                p += 500
+            }
+            return before to after
         }
+        // How well the notes of what plays together go together (null: one of them is drums or noise, or unheard).
+        fun harmony(l: Layout): Double? {
+            val from = maxOf(l.inAt, l.start); val to = if (l.style == Style.ECHO) swap else minOf(l.end, swap + 2 * bar)
+            if (to - from < 2000) return null
+            return Listen.harmony(out?.notes(from.toDouble(), to.toDouble()), inn?.notes(inTime(l, from), inTime(l, to)))
+        }
+        // A DJ keeps a long blend for tracks whose keys go together and whose voices don't overlap: clashing notes
+        // get the short way (the echo, the next track on the swap); a voice over a voice gets a shorter lead and
+        // tail, the echo if even 2 bars clash.
+        var why = ""
+        var l: Layout
+        if (aligned) {
+            val leadBars = (intro / (bar * rate)).toInt().coerceIn(4, 8).toDouble()
+            l = layout(Style.BLEND, leadBars, 4.0, true)
+            val h0 = harmony(l)
+            if (h0 != null && h0 < 0.15) {
+                why = "keys clash (${"%.2f".format(h0)})"
+                l = layout(Style.ECHO, 0.0, 0.0, false)
+            } else {
+                if (h0 != null && h0 < 0.3) { l = layout(Style.BLEND, minOf(leadBars, 4.0), 2.0, true); why = "keys apart (${"%.2f".format(h0)})" }
+                var v = voices(l)
+                val alone = v
+                for (lead in listOf(4.0, 2.0)) if (v.first > 1000 && l.inAt < swap - (lead * bar).toLong() - 10) {
+                    l = layout(Style.BLEND, lead, (l.end - swap).toDouble() / bar, true); v = voices(l)
+                }
+                if (v.second > 1000) { l = layout(Style.BLEND, (swap - l.start).toDouble() / bar, 1.0, true); v = voices(l) }
+                if (v.first > 1000) { why = "voices"; l = layout(Style.ECHO, 0.0, 0.0, false) }
+                else if (v != alone) why += if (why.isEmpty()) "voices" else ", voices"
+            }
+        } else {
+            l = layout(Style.ECHO, 0.0, 0.0, quietIntro)
+            if (quietIntro) {
+                val h = harmony(l)
+                if (h != null && h < 0.15) { why = "keys clash (${"%.2f".format(h)})"; l = layout(Style.ECHO, 0.0, 0.0, false) }
+                else if (voices(l).first > 1000) { why = "voices"; l = layout(Style.ECHO, 0.0, 0.0, false) }
+            }
+        }
+        val style = l.style; val start = l.start; val inAt = l.inAt; val end = l.end; val nextStart = l.nextStart
+        val v = voices(l)
+        fun share(f: Features?) = if (f == null || f.voice.isEmpty()) "-" else "${f.voice.count { it >= 0.5f } * 100 / f.voice.size}%"
+        Log.i("YMUC", "automix listen: keys ${Listen.key(out?.notes(swap - 30_000.0, swap.toDouble()))}→" +
+            "${Listen.key(inn?.notes(drop.toDouble(), drop + 30_000.0))} harmony ${harmony(l)?.let { "%.2f".format(it) } ?: "-"} " +
+            "voice ${share(out)}/${share(inn)} together ${v.first}+${v.second} ms${if (why.isEmpty()) "" else " — $why"}")
                 Log.i("YMUC", "automix plan: $current→$next ${style.name} mix $start-$end swap $swap (bar ${bar}ms) " +
             "next from $nextStart, plays at $inAt, drop $drop, ratio ${"%.3f".format(ratio)} speeds out ${"%.3f".format(outSpeed)} " +
             "in ${"%.3f".format(rate)}→1, aligned $aligned")

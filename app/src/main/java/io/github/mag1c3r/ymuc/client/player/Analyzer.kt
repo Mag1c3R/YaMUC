@@ -51,6 +51,29 @@ class Features(
     val hasGrid get() = beatMs > 0
     private val barMs get() = beatMs * 4
 
+    /** From [heardFromMs] on the track: the notes, 12 a second (see [Listen.chroma]). */
+    var heardFromMs = 0L
+    var chroma = FloatArray(0)
+    /** How sure a classifier is of a voice, one a second; empty: not listened for (the voice rules are off). */
+    var voice = FloatArray(0)
+
+    /** The notes of [a]…[b] ms on the track, summed; null outside what was heard. */
+    fun notes(a: Double, b: Double): FloatArray? {
+        val n = chroma.size / 12
+        val i = kotlin.math.floor((a - heardFromMs) / 1000).toInt().coerceAtLeast(0)
+        val j = kotlin.math.ceil((b - heardFromMs) / 1000).toInt().coerceAtMost(n)
+        if (j - i < 2) return null
+        val c = FloatArray(12)
+        for (s in i until j) for (p in 0 until 12) c[p] += chroma[s * 12 + p]
+        return c
+    }
+
+    /** A voice is heard at [ms] on the track (false where nothing was heard). */
+    fun voiced(ms: Double): Boolean {
+        val i = kotlin.math.floor((ms - heardFromMs) / 1000).toInt()
+        return i in voice.indices && voice[i] >= 0.5f
+    }
+
     /** The downbeat nearest to [ms]. */
     fun nearestBar(ms: Double): Double = if (!hasGrid) ms else downbeatMs + Math.round((ms - downbeatMs) / barMs) * barMs
     /** The first downbeat at or after [ms] (a few ms early counts). */
@@ -74,10 +97,14 @@ object Analyzer {
      */
     fun analyze(app: App, id: String, fromMs: Long, toMs: Long, ending: Boolean, deadlineMs: Long = 25_000): Features? {
         val started = SystemClock.elapsedRealtime()
-        val env = runCatching { decode(app, id, fromMs.coerceAtLeast(0), toMs, started + deadlineMs) }
+        val env = runCatching { decode(app, id, fromMs.coerceAtLeast(0), toMs, started + deadlineMs, keep = true) }
             .onFailure { Log.w("YMUC", "automix: decode $id failed: ${it.message}") }.getOrNull() ?: return null
         if (env.size < 200) return null
         return env.features(ending).also {
+            it.heardFromMs = env.startMs
+            it.chroma = Listen.chroma(env.kept, env.keptCount, env.keptRate)
+            it.voice = Voice.voice(app, env.kept, env.keptCount, env.keptRate)
+            Log.i("YMUC", "automix: $id voice ${it.voice.joinToString("") { v -> if (v >= 0.5f) "V" else if (v >= 0.2f) "v" else "." }}")
             Log.i("YMUC", "automix: $id ${fromMs / 1000}-${toMs / 1000}s bpm=${"%.1f".format(it.bpm)} conf=${"%.2f".format(it.confidence)} " +
                 "steady=${it.steady} sound=${it.firstSoundMs} body=${it.bodyStartMs}-${it.bodyEndMs} intro=${"%.0f".format(it.introDb)}dB " +
                 "in ${SystemClock.elapsedRealtime() - started}ms")
@@ -93,7 +120,7 @@ object Analyzer {
         return Pulse(env.hopMs, env.pulse()).also { Log.i("YMUC", "beats: $id ${env.size} hops in ${SystemClock.elapsedRealtime() - started}ms") }
     }
 
-    private fun decode(app: App, id: String, fromMs: Long, toMs: Long, deadline: Long): Envelope? {
+    private fun decode(app: App, id: String, fromMs: Long, toMs: Long, deadline: Long, keep: Boolean = false): Envelope? {
         val source = Media3Source(TrackDataSource(app), Uri.parse("ymuc://track/$id"))
         val ex = MediaExtractor()
         var codec: MediaCodec? = null
@@ -131,7 +158,7 @@ object Analyzer {
                     buf.position(info.offset); buf.limit(info.offset + info.size)
                     val ptsMs = info.presentationTimeUs / 1000
                     if (info.size > 0 && ptsMs >= fromMs - 50 && ptsMs <= toMs) {
-                        val e = env ?: Envelope(rate, ptsMs).also { env = it }
+                        val e = env ?: Envelope(rate, ptsMs, keep).also { env = it }
                         if (float) { val fb = buf.asFloatBuffer(); val n = fb.remaining() / channels
                             for (k in 0 until n) { var s = 0f; for (ch in 0 until channels) s += fb.get(); e.add(s / channels) } }
                         else { val sb = buf.asShortBuffer(); val n = sb.remaining() / channels
@@ -149,7 +176,14 @@ object Analyzer {
     }
 
     /** Per-hop loudness of the whole sound and of the bass (below ~150 Hz). */
-    private class Envelope(val rate: Int, val startMs: Long) {
+    private class Envelope(val rate: Int, val startMs: Long, keep: Boolean = false) {
+        /** With [keep]: the sound itself, at half the rate above 32 kHz (for the notes; 11 kHz of it is plenty). */
+        private val half = rate >= 32_000
+        val keptRate = if (half) rate / 2 else rate
+        var kept = FloatArray(if (keep) keptRate * 64 else 0); private set
+        var keptCount = 0; private set
+        private val keeping = keep
+        private var odd = false; private var prev = 0f
         val hop = max(64, (rate * HOP_S).roundToInt())
         val hopMs = hop * 1000.0 / rate
         private val a = 1 - exp(-2 * PI * 150 / rate).toFloat()
@@ -159,6 +193,13 @@ object Analyzer {
         val size get() = all.size
 
         fun add(x: Float) {
+            if (keeping) {
+                if (!half || odd) {
+                    if (keptCount == kept.size) kept = kept.copyOf(kept.size * 2)
+                    kept[keptCount++] = if (half) (prev + x) / 2 else x
+                }
+                prev = x; odd = !odd
+            }
             low += a * (x - low)
             sumAll += x * x; sumLow += low * low
             if (++n == hop) { all += (sumAll / n).toFloat(); bass += (sumLow / n).toFloat(); sumAll = 0.0; sumLow = 0.0; n = 0 }
