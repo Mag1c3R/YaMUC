@@ -67,53 +67,6 @@ import kotlinx.coroutines.delay
 
 private val app get() = App.instance
 
-// ---- Главная ----------------------------------------------------------------------------------
-@Composable
-fun HomeScreen(nav: NavController) {
-    val account by app.auth.account.collectAsState()
-    val (chart, retry) = rememberLoad("chart") { app.restore.fixAll(app.api.chart()) }
-    val chartReady = androidx.compose.runtime.remember(chart is Load.Ready) { android.os.SystemClock.uptimeMillis() }
-    androidx.compose.runtime.CompositionLocalProvider(LocalAppearStart provides chartReady) {
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
-        item {
-            Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("YaMUC", color = Accent, fontSize = 28.sp, fontWeight = FontWeight.Black)
-                    Text(account?.let { "Привет, ${it.name.ifEmpty { it.login }}" } ?: "Яндекс Музыка без цензуры", color = Muted)
-                }
-                IconButton(onClick = { nav.navigate("settings") }) { Icon(Icons.Filled.Settings, "Настройки") }
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                QuickTile("Мне нравится", Icons.Filled.Favorite, Modifier.weight(1f)) { nav.navigate(if (account != null) "likes" else "login") }
-                QuickTile("Скачанные", Icons.Filled.DownloadForOffline, Modifier.weight(1f)) { nav.navigate("downloads") }
-                QuickTile("База мода", Icons.Filled.SettingsBackupRestore, Modifier.weight(1f)) { nav.navigate("base") }
-            }
-        }
-        item { WaveCard() }
-        if (account == null) item { LoginCard(nav) }
-        item { SectionTitle("Чарт") }
-        when (val c = chart) {
-            is Load.Ready -> itemsIndexed(c.value.take(50), key = { _, t -> "c" + t.id }) { i, t -> TrackRow(t, nav, number = i + 1) { app.player.play(c.value, i) } }
-            is Load.Failed -> item { Message(Icons.Filled.CloudOff, c.message, "Повторить", retry) }
-            Load.Loading -> item { SkeletonList(6) }
-        }
-    }
-    }
-}
-
-@Composable
-private fun QuickTile(title: String, icon: ImageVector, modifier: Modifier, onClick: () -> Unit) {
-    val interaction = androidx.compose.runtime.remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    Column(modifier.pressScale(interaction, 0.93f).clip(RoundedCornerShape(14.dp)).background(Color(0xFF1C1C1C))
-        .clickable(interaction, androidx.compose.material3.ripple(), onClick = onClick).padding(14.dp)) {
-        Icon(icon, null, tint = Accent)
-        Spacer(Modifier.height(10.dp))
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
 @Composable
 fun LoginCard(nav: NavController) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clip(RoundedCornerShape(16.dp))
@@ -209,7 +162,7 @@ private fun SearchResults(r: SearchResult, nav: NavController) {
 
 // ---- Альбом, артист, плейлист -------------------------------------------------------------------
 @Composable
-private fun PlayButtons(tracks: List<Track>) {
+fun PlayButtons(tracks: List<Track>) {
     Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Button(onClick = { app.player.play(tracks, tracks.indexOfFirst { it.playable }.coerceAtLeast(0)) }, enabled = tracks.any { it.playable },
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black)) {
@@ -380,8 +333,7 @@ fun LikesScreen(nav: NavController) {
     val account by app.auth.account.collectAsState()
     val likes by app.likes.collectAsState()
     val (load, retry) = rememberLoad(account?.uid, likes.size) {
-        val uid = account?.uid ?: throw IllegalStateException("Войдите через Яндекс ID")
-        app.restore.fixAll(app.api.tracks(app.api.likedIds(uid)))
+        HomeData.likes(account?.uid ?: throw IllegalStateException("Войдите через Яндекс ID"))
     }
     TrackListScreen(nav, "Мне нравится", load, retry)
 }

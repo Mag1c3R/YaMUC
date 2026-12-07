@@ -81,6 +81,19 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -212,7 +225,8 @@ private fun PlayPauseIcon(playing: Boolean, tint: Color, size: Dp) {
 }
 
 @Composable
-fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier) {
+fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {}, onCoverBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
+               compact: Boolean = false, radius: androidx.compose.ui.unit.Dp = 22.dp) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     var shown by remember { mutableStateOf<Track?>(null) }
@@ -228,10 +242,13 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier) {
         val threshold = with(density) { 90.dp.toPx() }
         var offset by remember { mutableFloatStateOf(0f) }
         val progress by animateFloatAsState(if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f, tween(250), label = "mini-progress")
-        Column(modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).clickable(onClick = onOpen)) {
-            LinearProgressIndicator(progress = { progress }, color = Accent, trackColor = Color(0xFF2A2A2A), drawStopIndicator = {}, gapSize = 0.dp,
+        // Compact: between the current tab and search in the folded bar, with play only.
+        Column(modifier.fillMaxWidth().onGloballyPositioned { onBounds(it.boundsInRoot()) }.clip(RoundedCornerShape(radius)).clickable(onClick = onOpen),
+            verticalArrangement = Arrangement.Center) {
+            if (!compact) LinearProgressIndicator(progress = { progress }, color = Accent, trackColor = Color(0xFF2A2A2A), drawStopIndicator = {}, gapSize = 0.dp,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(2.dp))
-            Row(Modifier.padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(if (compact) Modifier.padding(start = 10.dp, end = 2.dp) else Modifier.padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 // Swipe the track left or right to skip, like in Yandex Music.
                 Box(
                     Modifier.weight(1f).draggable(
@@ -248,7 +265,8 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier) {
                 ) {
                     AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "mini-track") { t ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Cover(t.coverUri, 44.dp, radius = 14.dp)
+                            Cover(t.coverUri, if (compact) 38.dp else 44.dp, radius = if (compact) 10.dp else 14.dp,
+                                modifier = Modifier.onGloballyPositioned { if (t.id == track.id) onCoverBounds(it.boundsInRoot()) })
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(t.fullTitle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, color = Color.White)
@@ -258,12 +276,12 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier) {
                         }
                     }
                 }
-                LikeButton(track, iconSize = 22.dp)
+                if (!compact) LikeButton(track, iconSize = 22.dp)
                 Box(contentAlignment = Alignment.Center) {
                     if (now.buffering) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(36.dp))
                     PressButton(onClick = { app.player.toggle() }) { PlayPauseIcon(now.playing, Color.White, 28.dp) }
                 }
-                PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Следующий", tint = Color.White) }
+                if (!compact) PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Следующий", tint = Color.White) }
             }
         }
     }
@@ -285,7 +303,17 @@ private fun ModeButton(icon: ImageVector, description: String, active: Boolean, 
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun FullPlayer(nav: NavController, onClose: () -> Unit) {
+fun FullPlayer(
+    nav: NavController,
+    onClose: () -> Unit,
+    /** The vertical pull on the player; the layer around it moves the card. */
+    onDrag: (Float) -> Unit = {},
+    onDragStop: (Float) -> Unit = {},
+    /** While the cover flies between the mini player and here, this one hides. */
+    hideCover: Boolean = false,
+    /** Where the big cover is, in the player's own coordinates (null while the lyrics stand in for it). */
+    onCoverFrame: (androidx.compose.ui.geometry.Rect?) -> Unit = {},
+) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
@@ -293,30 +321,23 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
     val (position, duration) = rememberProgress()
     val tint = rememberCoverTint(track.coverUri)
     val density = LocalDensity.current
-    var dragY by remember { mutableFloatStateOf(0f) }
+    val root = remember { arrayOfNulls<LayoutCoordinates>(1) }
     var lyricsOpen by rememberSaveable { mutableStateOf(false) }
     var queueOpen by remember { mutableStateOf(false) }
     val wave by app.player.wave.active.collectAsState()
     BackHandler(onBack = { if (lyricsOpen) lyricsOpen = false else onClose() })
+    LaunchedEffect(lyricsOpen) { if (lyricsOpen) onCoverFrame(null) }
 
     CompositionLocalProvider(LocalContentColor provides Color.White) {
         BoxWithConstraints(
             Modifier.fillMaxSize()
-                .graphicsLayer {
-                    // Pull the player down to close it; it shrinks and rounds as it goes.
-                    val f = (dragY / size.height).coerceIn(0f, 1f)
-                    translationY = dragY
-                    scaleX = 1f - f * 0.1f; scaleY = scaleX
-                    shape = RoundedCornerShape(32.dp * (f * 4).coerceAtMost(1f)); clip = f > 0f
-                }
+                .onGloballyPositioned { root[0] = it }
                 .background(Brush.verticalGradient(listOf(tint, Color(0xFF0E0E0E)), endY = with(density) { 700.dp.toPx() }))
                 .draggable(
                     orientation = Orientation.Vertical,
-                    state = rememberDraggableState { dragY = (dragY + it).coerceAtLeast(0f) },
-                    onDragStopped = { velocity ->
-                        if (dragY > with(density) { 160.dp.toPx() } || velocity > 2400f) onClose()
-                        else animate(dragY, 0f, animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow)) { v, _ -> dragY = v }
-                    },
+                    // Pull the player down to close it: the card follows the finger.
+                    state = rememberDraggableState { onDrag(it) },
+                    onDragStopped = { velocity -> onDragStop(velocity) },
                 )
                 .clickable(enabled = false) {},
         ) {
@@ -369,7 +390,9 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                                         scaleX = coverScale; scaleY = coverScale
                                         translationX = coverX
                                         rotationZ = coverX / coverWidth * 6f
-                                    },
+                                        alpha = if (hideCover) 0f else 1f
+                                    }
+                                    .onGloballyPositioned { c -> root[0]?.takeIf { it.isAttached }?.let { onCoverFrame(it.localBoundingBoxOf(c)) } },
                             ) {
                                 AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "cover", modifier = Modifier.fillMaxSize()) { t ->
                                     Box(Modifier.fillMaxSize().shadow(24.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black, spotColor = Color.Black)) {
@@ -408,29 +431,14 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                 }
                 Spacer(Modifier.height(12.dp))
 
-                // Seek bar: thin, grows under the finger.
-                val sliderInteraction = remember { MutableInteractionSource() }
-                val dragged by sliderInteraction.collectIsDraggedAsState()
-                val pressed by sliderInteraction.collectIsPressedAsState()
+                // Seek bar: thin, grows under the finger; the thumb sits exactly on the end of the yellow part.
                 var seeking by remember { mutableStateOf(false) }
                 var seekValue by remember { mutableFloatStateOf(0f) }
-                val active = seeking || dragged || pressed
                 val fraction = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
-                val thumb by animateDpAsState(if (active) 18.dp else 12.dp, label = "thumb")
-                val trackHeight by animateDpAsState(if (active) 8.dp else 4.dp, label = "track")
-                Slider(
+                SeekBar(
                     value = if (seeking) seekValue else fraction,
-                    onValueChange = { seeking = true; seekValue = it },
-                    onValueChangeFinished = { app.player.seek((seekValue * duration).toLong()); seeking = false },
-                    interactionSource = sliderInteraction,
-                    thumb = { Box(Modifier.size(thumb).shadow(2.dp, CircleShape).clip(CircleShape).background(Color.White)) },
-                    track = { state ->
-                        SliderDefaults.Track(
-                            sliderState = state, modifier = Modifier.height(trackHeight),
-                            colors = SliderDefaults.colors(activeTrackColor = Accent, inactiveTrackColor = Color.White.copy(alpha = 0.18f)),
-                            drawStopIndicator = null, thumbTrackGapSize = 0.dp,
-                        )
-                    },
+                    onChange = { seeking = true; seekValue = it },
+                    onDone = { app.player.seek((seekValue * duration).toLong()); seeking = false },
                 )
                 Row(Modifier.fillMaxWidth()) {
                     Text(formatDuration(if (seeking) (seekValue * duration).toLong() else position).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
@@ -460,6 +468,47 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
         }
     }
     if (queueOpen) QueueSheet { queueOpen = false }
+}
+
+/** The player's seek bar, drawn by hand so the thumb is centred on the end of the filled part. */
+@Composable
+private fun SeekBar(value: Float, onChange: (Float) -> Unit, onDone: () -> Unit) {
+    val change by androidx.compose.runtime.rememberUpdatedState(onChange)
+    val done by androidx.compose.runtime.rememberUpdatedState(onDone)
+    var touching by remember { mutableStateOf(false) }
+    val thumb by animateDpAsState(if (touching) 18.dp else 12.dp, label = "thumb")
+    val line by animateDpAsState(if (touching) 8.dp else 4.dp, label = "track")
+    Box(
+        Modifier.fillMaxWidth().height(32.dp)
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(value, 0f..1f)
+                setProgress { change(it.coerceIn(0f, 1f)); done(); true }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val pad = 9.dp.toPx()
+                    fun at(x: Float) = ((x - pad) / (size.width - 2 * pad)).coerceIn(0f, 1f)
+                    val down = awaitFirstDown()
+                    touching = true
+                    down.consume(); change(at(down.position.x))
+                    while (true) {
+                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!c.pressed) break
+                        c.consume(); change(at(c.position.x))
+                    }
+                    touching = false
+                    done()
+                }
+            }
+            .drawBehind {
+                val pad = 9.dp.toPx(); val w = size.width - 2 * pad; val cy = size.height / 2
+                val x = pad + w * value; val th = line.toPx(); val r = thumb.toPx() / 2
+                drawLine(Color.White.copy(alpha = 0.18f), Offset(pad, cy), Offset(pad + w, cy), th, StrokeCap.Round)
+                drawLine(Accent, Offset(pad, cy), Offset(x, cy), th, StrokeCap.Round)
+                drawCircle(Color.Black.copy(alpha = 0.3f), r + 1.dp.toPx(), Offset(x, cy + 1.dp.toPx()))
+                drawCircle(Color.White, r, Offset(x, cy))
+            },
+    )
 }
 
 /** A big labelled button under the player controls (icon over label); lights up yellow while its mode is on. */

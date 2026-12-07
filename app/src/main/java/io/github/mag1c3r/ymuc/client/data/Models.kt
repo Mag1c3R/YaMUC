@@ -51,6 +51,8 @@ data class Album(
     val year: Int?,
     val trackCount: Int,
     val volumes: List<List<Track>> = emptyList(),
+    /** The release day (epoch millis), when Yandex gives it. */
+    val released: Long? = null,
 ) {
     val artistLine: String get() = artists.joinToString(", ") { it.name }
     val tracks: List<Track> get() = volumes.flatten()

@@ -94,6 +94,10 @@ class Api(private val auth: Auth) {
     suspend fun artistTracks(id: String, page: Int = 0, size: Int = 50): List<Track> =
         get("artists/$id/tracks?page=$page&page-size=$size").getJSONObject("result").optJSONArray("tracks").objects().mapNotNull { parseTrack(it) }
 
+    /** The artist's own releases, newest first. */
+    suspend fun artistReleases(id: String, size: Int = 4): List<Album> =
+        get("artists/$id/direct-albums?page=0&page-size=$size&sort-by=year").getJSONObject("result").optJSONArray("albums").objects().mapNotNull { parseAlbum(it) }
+
     suspend fun tracks(ids: List<String>): List<Track> {
         if (ids.isEmpty()) return emptyList()
         val out = ArrayList<Track>()
@@ -234,7 +238,10 @@ class Api(private val auth: Auth) {
         fun parseAlbum(o: JSONObject): Album? {
             val id = o.idString() ?: return null
             return Album(id, o.optString("title"), parseArtists(o.optJSONArray("artists")),
-                o.optString("coverUri").ifEmpty { null }, o.optInt("year").takeIf { it > 0 }, o.optInt("trackCount"))
+                o.optString("coverUri").ifEmpty { null }, o.optInt("year").takeIf { it > 0 }, o.optInt("trackCount"),
+                released = o.optString("releaseDate").takeIf { it.isNotEmpty() }?.let { s ->
+                    runCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }.getOrNull()
+                })
         }
 
         fun parseArtist(o: JSONObject): Artist? {

@@ -68,6 +68,17 @@ import androidx.compose.ui.unit.sp
 import io.github.mag1c3r.ymuc.client.App
 import io.github.mag1c3r.ymuc.client.data.WaveSettings
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.semantics
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -98,110 +109,133 @@ private fun label(s: WaveSettings): String = listOfNotNull(
     LANGUAGE.firstOrNull { it.first == s.language && it.first != "any" }?.second,
 ).joinToString(" · ")
 
-/** «Моя волна» on the home screen: tap plays, ⚙ opens the settings. */
+/**
+ * «Моя волна» as its own tab: the moving colours fill the top of the screen, the bars of the tab's icon dance while
+ * the wave plays, and the wave's settings sit right under the button.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun WaveCard() {
-    val app = App.instance
-    val active by app.player.wave.active.collectAsState()
-    val starting by app.player.waveStarting.collectAsState()
-    val settings by app.player.wave.settings.collectAsState()
-    val mix by app.player.wave.mixBase.collectAsState()
-    val now by app.player.state.collectAsState()
-    var sheet by remember { mutableStateOf(false) }
-    val playing = active && now.playing
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().height(176.dp)
-            .pressScale(interaction, 0.97f)
-            .shadow(if (playing) 22.dp else 8.dp, RoundedCornerShape(26.dp), spotColor = Accent)
-            .clip(RoundedCornerShape(26.dp)).background(Color(0xFF120F05))
-            .clickable(interaction, null) { if (active) app.player.toggle() else app.player.playWave() },
-    ) {
-        WaveBlobs(playing, Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent))))
-        Column(Modifier.padding(20.dp).fillMaxSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Моя волна", fontSize = 30.sp, fontWeight = FontWeight.Black, color = Color.White, modifier = Modifier.weight(1f))
-                IconButton(onClick = { sheet = true }) { Icon(Icons.Filled.Tune, "Настроить волну", tint = Color.White) }
-            }
-            AnimatedContent(if (active) (now.track?.let { "${it.fullTitle} — ${it.artistLine}" } ?: "") else "", label = "wave-sub",
-                transitionSpec = { (fadeIn(tween(300)) togetherWith fadeOut(tween(150))) }) { s ->
-                Text(s.ifEmpty { label(settings).ifEmpty { "Бесконечный поток под ваш вкус" } }, color = Color.White.copy(alpha = 0.85f), fontSize = 14.sp, maxLines = 1)
-            }
-            Spacer(Modifier.weight(1f))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AnimatedVisibility(mix, enter = fadeIn() + scaleIn(initialScale = 0.6f), exit = fadeOut() + scaleOut(targetScale = 0.6f)) {
-                    Text("без цензуры", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clip(CircleShape).background(Color.White.copy(alpha = 0.9f)).padding(horizontal = 10.dp, vertical = 4.dp))
-                }
-                Spacer(Modifier.weight(1f))
-                if (playing) EqualizerBars(true, Modifier.size(22.dp).padding(end = 2.dp), color = Color.White)
-                Spacer(Modifier.width(10.dp))
-                val scale by animateFloatAsState(if (playing) 1.08f else 1f, spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessLow), label = "wave-btn")
-                Box(Modifier.size(56.dp).graphicsLayer { scaleX = scale; scaleY = scale }.shadow(10.dp, CircleShape).clip(CircleShape).background(Color.Black),
-                    contentAlignment = Alignment.Center) {
-                    if (starting) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(30.dp))
-                    else AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.4f) + fadeOut()) }, label = "wave-icon") { p ->
-                        Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "Пауза" else "Слушать волну", tint = Accent, modifier = Modifier.size(32.dp))
-                    }
-                }
-            }
-        }
-    }
-    if (sheet) WaveSettingsSheet { sheet = false }
-}
-
-private val DIVERSITY = listOf("favorite" to "Любимое", "discover" to "Незнакомое", "popular" to "Популярное", "default" to "Любое")
-private val MOOD = listOf("active" to "Бодрое", "fun" to "Весёлое", "calm" to "Спокойное", "sad" to "Грустное", "all" to "Любое")
-private val LANGUAGE = listOf("russian" to "Русский", "not-russian" to "Иностранный", "any" to "Любой")
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-fun WaveSettingsSheet(onClose: () -> Unit) {
+fun WaveScreen(nav: androidx.navigation.NavController) {
     val app = App.instance
     val wave = app.player.wave
+    val active by wave.active.collectAsState()
+    val starting by app.player.waveStarting.collectAsState()
     val settings by wave.settings.collectAsState()
     val mix by wave.mixBase.collectAsState()
-    val active by wave.active.collectAsState()
+    val now by app.player.state.collectAsState()
+    val account by app.auth.account.collectAsState()
+    val playing = active && now.playing
     val scope = rememberCoroutineScope()
-    var changed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { if (app.auth.token != null) wave.loadSettings() }
-    fun update(s: WaveSettings) {
-        changed = true
-        scope.launch { runCatching { wave.updateSettings(s) } }
+    var restart by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    LaunchedEffect(account) { if (app.auth.token != null) runCatching { wave.loadSettings() } }
+    // A playing wave picks up new settings by starting over, once the taps stop.
+    fun changed() {
+        if (!active) return
+        restart?.cancel()
+        restart = scope.launch { kotlinx.coroutines.delay(900); app.player.playWave() }
     }
-    ModalBottomSheet(onDismissRequest = {
-        // New settings take effect at once when the wave is already playing.
-        if (changed && active) app.player.playWave()
-        onClose()
-    }, containerColor = Color(0xFF161616), contentColor = Color.White) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp).navigationBarsPadding()) {
-            Text("Настроить волну", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text("Яндекс подберёт треки под выбранное", color = Muted, fontSize = 13.sp)
-            Group("Характер", DIVERSITY, settings.diversity) { update(settings.copy(diversity = it)) }
-            Group("Настроение", MOOD, settings.mood) { update(settings.copy(mood = it)) }
-            Group("Язык", LANGUAGE, settings.language) { update(settings.copy(language = it)) }
-            Spacer(Modifier.height(18.dp))
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xFF1F1F1F)).clickable { changed = true; wave.setMixBase(!mix) }
-                .padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Без цензуры", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Text("Подмешивать треки, которые Яндекс заблокировал: из базы мода, по артистам из волны", color = Muted, fontSize = 13.sp)
+    fun update(s: WaveSettings) { scope.launch { runCatching { wave.updateSettings(s) } }; changed() }
+    val topInset = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+
+    // The screen reaches up under the status bar (undoing the scaffold's top padding), so the colours fill the top.
+    val topPx = with(androidx.compose.ui.platform.LocalDensity.current) { topInset.roundToPx() }
+    Column(Modifier.layout { m, c ->
+            val p = m.measure(c.copy(minHeight = c.minHeight + topPx, maxHeight = if (c.hasBoundedHeight) c.maxHeight + topPx else c.maxHeight))
+            layout(p.width, p.height - topPx) { p.place(0, -topPx) }
+        }.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp + LocalBarInset.current)) {
+        Box(Modifier.fillMaxWidth().height(470.dp + topInset).clipToBounds()) {
+            WaveBlobs(playing, Modifier.fillMaxSize().background(Color(0xFF1A1405)))
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.5f to Color.Transparent, 1f to Color(0xFF0E0E0E))))
+            IconButton(onClick = { nav.navigate("settings") }, modifier = Modifier.align(Alignment.TopEnd).padding(top = topInset + 8.dp, end = 4.dp)) {
+                Icon(Icons.Filled.Settings, "Настройки", tint = Color.White)
+            }
+            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                WaveBars(playing, Modifier.height(64.dp).width(96.dp))
+                Spacer(Modifier.height(12.dp))
+                Text("Моя волна", fontSize = 42.sp, fontWeight = FontWeight.Black, color = Color.White)
+                AnimatedContent(if (active) (now.track?.let { "${it.artistLine} — ${it.fullTitle}" } ?: "") else "", label = "wave-sub",
+                    transitionSpec = { (fadeIn(tween(300)) togetherWith fadeOut(tween(150))) }) { s ->
+                    Text(s.ifEmpty { label(settings).ifEmpty { "Бесконечный поток под ваш вкус" } }, color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 32.dp))
                 }
-                Switch(mix, onCheckedChange = { changed = true; wave.setMixBase(it) }, colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Accent))
+                Spacer(Modifier.height(18.dp))
+                val scale by animateFloatAsState(if (playing) 1.06f else 1f, spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessLow), label = "wave-btn")
+                val interaction = remember { MutableInteractionSource() }
+                Box(Modifier.size(78.dp).graphicsLayer { scaleX = scale; scaleY = scale }.pressScale(interaction, 0.9f)
+                    .shadow(if (playing) 24.dp else 10.dp, CircleShape, spotColor = Accent, ambientColor = Accent).clip(CircleShape).background(Accent)
+                    .clickable(interaction, null) { when { active -> app.player.toggle(); account != null -> app.player.playWave(); else -> nav.navigate("login") } },
+                    contentAlignment = Alignment.Center) {
+                    if (starting) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(32.dp))
+                    else AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.4f) + fadeOut()) }, label = "wave-icon") { p ->
+                        Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "Пауза" else "Слушать волну", tint = Color.Black, modifier = Modifier.size(40.dp))
+                    }
+                }
+                AnimatedVisibility(mix, enter = fadeIn() + scaleIn(initialScale = 0.6f), exit = fadeOut() + scaleOut(targetScale = 0.6f)) {
+                    Text("без цензуры", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 12.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.9f)).padding(horizontal = 10.dp, vertical = 4.dp))
+                }
+            }
+        }
+        Column {
+            if (account == null) { LoginCard(nav); Spacer(Modifier.height(8.dp)) }
+            Column {
+                Text("Настроить волну", fontSize = 21.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 16.dp))
+                Group("Характер", DIVERSITY, settings.diversity) { update(settings.copy(diversity = it)) }
+                Group("Настроение", MOOD, settings.mood) { update(settings.copy(mood = it)) }
+                Group("Язык", LANGUAGE, settings.language) { update(settings.copy(language = it)) }
+                Spacer(Modifier.height(18.dp))
+                Row(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xFF1F1F1F)).clickable { wave.setMixBase(!mix); changed() }
+                    .padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Без цензуры", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Подмешивать треки, которые Яндекс заблокировал: из базы мода, по артистам из волны", color = Muted, fontSize = 13.sp)
+                    }
+                    Switch(mix, onCheckedChange = { wave.setMixBase(it); changed() }, colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Accent))
+                }
             }
         }
     }
 }
+
+/** The five bars of the tab's icon, dancing while the wave plays. */
+@Composable
+private fun WaveBars(playing: Boolean, modifier: Modifier) {
+    var t by remember { mutableFloatStateOf(0f) }
+    val motion by animateFloatAsState(if (playing) 1f else 0f, spring(dampingRatio = 0.7f, stiffness = 300f), label = "bars-motion")
+    LaunchedEffect(playing) {
+        if (!playing) return@LaunchedEffect
+        var last = 0L
+        while (true) withFrameNanos { n -> if (last != 0L) t += (n - last) / 1e9f; last = n }
+    }
+    val rest = floatArrayOf(0.27f, 0.65f, 1f, 0.57f, 0.22f)
+    Canvas(modifier.semantics { invisibleToUser() }) {
+        val h = size.height; val bw = h * 0.15f; val gap = h * 0.09f
+        val total = bw * 5 + gap * 4
+        var x = (size.width - total) / 2
+        for (i in 0 until 5) {
+            val live = 0.3f + 0.7f * kotlin.math.abs(sin(t * (2.1f + i * 0.37f) + i * 1.3f))
+            val k = rest[i] + (live - rest[i]) * motion
+            val bh = maxOf(bw, h * k)
+            drawRoundRect(Accent, Offset(x, (h - bh) / 2), androidx.compose.ui.geometry.Size(bw, bh), androidx.compose.ui.geometry.CornerRadius(bw / 2))
+            x += bw + gap
+        }
+    }
+}
+
+// «Любое» first: it is the default, so the chosen chip shows before the line is scrolled.
+private val DIVERSITY = listOf("default" to "Любое", "favorite" to "Любимое", "discover" to "Незнакомое", "popular" to "Популярное")
+private val MOOD = listOf("all" to "Любое", "active" to "Бодрое", "fun" to "Весёлое", "calm" to "Спокойное", "sad" to "Грустное")
+private val LANGUAGE = listOf("any" to "Любой", "russian" to "Русский", "not-russian" to "Иностранный")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Group(title: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
     Spacer(Modifier.height(16.dp))
-    Text(title, color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+    Text(title, color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
     Spacer(Modifier.height(8.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // One line that scrolls sideways, edge to edge, so no chip drops onto a line of its own.
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         options.forEach { (id, name) -> Chip(name, id == selected) { onSelect(id) } }
     }
 }

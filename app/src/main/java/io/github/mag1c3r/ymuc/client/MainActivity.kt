@@ -3,6 +3,8 @@ package io.github.mag1c3r.ymuc.client
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import kotlinx.coroutines.delay
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -108,6 +110,9 @@ import io.github.mag1c3r.ymuc.client.ui.LocalBarInset
 import io.github.mag1c3r.ymuc.client.ui.backdropSource
 import io.github.mag1c3r.ymuc.client.ui.glass
 import io.github.mag1c3r.ymuc.client.ui.rememberBackdrop
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 
 class MainActivity : ComponentActivity() {
     private lateinit var updater: Updater
@@ -145,7 +150,12 @@ class MainActivity : ComponentActivity() {
 
 // The same drawings as on iPhone (Assets.xcassets/tab-*.imageset).
 private data class Tab(val route: String, val title: String, val icon: Int)
-private val tabs = listOf(Tab("home", "Главная", R.drawable.ic_tab_home), Tab("search", "Поиск", R.drawable.ic_tab_search), Tab("collection", "Коллекция", R.drawable.ic_tab_collection))
+private val tabs = listOf(Tab("wave", "Волна", R.drawable.ic_tab_wave), Tab("home", "Главная", R.drawable.ic_tab_home),
+    Tab("collection", "Коллекция", R.drawable.ic_tab_collection), Tab("search", "Поиск", R.drawable.ic_tab_search))
+private const val SEARCH_TAB = 3
+private val BAR = 58.dp
+private val BAR_GAP = 8.dp
+private val MINI_HEIGHT = 62.dp
 
 private val SETTINGS_ROUTES = setOf("settings", "equalizer", "whatsnew")
 
@@ -157,29 +167,84 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     val now by app.player.state.collectAsState()
     val error by app.player.error.collectAsState()
     var playerOpen by rememberSaveable { mutableStateOf(false) }
+    // The full player is a card that grows out of the mini player and shrinks back into it, as on iPhone.
+    val card = remember { PlayerCardState(if (playerOpen) 1f else 0f) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    fun openPlayer() { if (now.track != null && !playerOpen) { playerOpen = true; scope.launch { card.open() } } }
+    fun closePlayer() { if (playerOpen) { playerOpen = false; scope.launch { card.close() } } }
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(error) { error?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show(); app.player.clearError() } }
     val route = entry?.destination?.route
+    // As in Apple Music: scrolling down with a track on folds the bar into the current tab's circle, the player
+    // between it and search; scrolling up (or reaching the top) unfolds it.
+    var folded by remember { mutableStateOf(false) }
+    val foldable = now.track != null && route !in SETTINGS_ROUTES && route != "login"
+    val fold = remember { Animatable(0f) }
+    LaunchedEffect(folded && foldable) { fold.animateTo(if (folded && foldable) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
+    LaunchedEffect(route) { folded = false }
+    val foldPx = with(androidx.compose.ui.platform.LocalDensity.current) { 36.dp.toPx() }
+    val scrollWatch = remember {
+        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+            var run = 0f
+            override fun onPostScroll(consumed: androidx.compose.ui.geometry.Offset, available: androidx.compose.ui.geometry.Offset,
+                                      source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
+                val dy = consumed.y
+                if (dy != 0f) {
+                    if ((dy < 0f) != (run < 0f)) run = 0f
+                    run += dy
+                    if (run < -foldPx) folded = true else if (run > foldPx) folded = false
+                }
+                // Pulled past the top of the list.
+                if (available.y > 0f) folded = false
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         val backdrop = rememberBackdrop()
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
                 // Floating liquid glass: the screens scroll on under the mini player and the tabs.
-                if (route != "login") Column(
-                    Modifier.navigationBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MiniPlayer(onOpen = { playerOpen = true }, modifier = Modifier.glass(backdrop, 22.dp))
+                if (route != "login") BoxWithConstraints(Modifier.navigationBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth()) {
+                    val full = maxWidth
+                    val p = fold.value
+                    val hasTrack = now.track != null
                     // Settings and the screens opened from them sit above the tabs, so the tabs hide there:
                     // with settings open inside one tab, switching tabs was confusing. Back returns.
-                    AnimatedVisibility(route !in SETTINGS_ROUTES, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-                        val current = tabs.indexOfFirst { t -> entry?.destination?.hierarchy?.any { it.route == t.route } == true }
-                        GlassTabs(backdrop, current) { i ->
-                            nav.navigate(tabs[i].route) {
-                                popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true; restoreState = true
+                    val showTabs = route !in SETTINGS_ROUTES
+                    val current = tabs.indexOfFirst { t -> entry?.destination?.hierarchy?.any { it.route == t.route } == true }
+                    fun select(i: Int) {
+                        folded = false
+                        nav.navigate(tabs[i].route) {
+                            popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                            launchSingleTop = true; restoreState = true
+                        }
+                    }
+                    val tabsShown by animateFloatAsState(if (showTabs) 1f else 0f, spring(dampingRatio = 0.9f, stiffness = 500f), label = "tabs-shown")
+                    val miniPart = if (hasTrack) MINI_HEIGHT + BAR_GAP else 0.dp
+                    val height = androidx.compose.ui.unit.lerp(miniPart + BAR * tabsShown, BAR, p).coerceAtLeast(if (hasTrack) BAR else 0.dp)
+                    Box(Modifier.fillMaxWidth().height(height)) {
+                        if (tabsShown > 0f) GlassTabs(backdrop, current, ::select, fold = p, fullWidth = full, onUnfold = { folded = false },
+                            modifier = Modifier.align(Alignment.BottomStart).graphicsLayer { alpha = tabsShown; translationY = (1f - tabsShown) * size.height })
+                        // Search: its own circle on the right while the bar is folded.
+                        if (p > 0f) {
+                            val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                            val searchHere = current == SEARCH_TAB
+                            Box(Modifier.align(Alignment.BottomEnd).size(BAR).graphicsLayer {
+                                    alpha = if (searchHere) 0f else p; val s = 0.6f + 0.4f * p; scaleX = s; scaleY = s
+                                }.glass(backdrop, BAR / 2).clickable(interaction, null, enabled = p > 0.5f && !searchHere) { select(SEARCH_TAB) }
+                                .semantics { contentDescription = tabs[SEARCH_TAB].title; role = Role.Button },
+                                contentAlignment = Alignment.Center) {
+                                Icon(ImageVector.vectorResource(tabs[SEARCH_TAB].icon), null, tint = Color(0xFFBDBDBD), modifier = Modifier.size(24.dp))
                             }
+                        }
+                        if (hasTrack) {
+                            val side = (BAR + BAR_GAP) * p
+                            val r = androidx.compose.ui.unit.lerp(22.dp, BAR / 2, p)
+                            MiniPlayer(onOpen = { openPlayer() }, compact = p > 0.5f, radius = r,
+                                modifier = Modifier.offset(x = side).width(full - side * 2).height(androidx.compose.ui.unit.lerp(MINI_HEIGHT, BAR, p)).glass(backdrop, r),
+                                onBounds = { card.mini = it }, onCoverBounds = { card.miniCover = it })
                         }
                     }
                 }
@@ -189,15 +254,18 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
             NavHost(
                 nav, startDestination = "home",
                 modifier = Modifier.padding(top = padding.calculateTopPadding(), bottom = if (route == "login") padding.calculateBottomPadding() else 0.dp)
-                    .backdropSource(backdrop),
+                    .backdropSource(backdrop).nestedScroll(scrollWatch),
                 enterTransition = { fadeIn(tween(220)) + slideInHorizontally(tween(280)) { it / 8 } },
                 exitTransition = { fadeOut(tween(160)) },
                 popEnterTransition = { fadeIn(tween(220)) },
                 popExitTransition = { fadeOut(tween(160)) + slideOutHorizontally(tween(280)) { it / 8 } },
             ) {
+                composable("wave") { io.github.mag1c3r.ymuc.client.ui.WaveScreen(nav) }
                 composable("home") { HomeScreen(nav) }
                 composable("search") { SearchScreen(nav) }
                 composable("collection") { CollectionScreen(nav) }
+                composable("chart") { io.github.mag1c3r.ymuc.client.ui.ChartScreen(nav) }
+                composable("releases") { io.github.mag1c3r.ymuc.client.ui.ReleasesScreen(nav) }
                 composable("likes") { LikesScreen(nav) }
                 composable("downloads") { DownloadsScreen(nav) }
                 composable("base") { BaseScreen(nav) }
@@ -212,12 +280,9 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
             }
             }
         }
-        AnimatedVisibility(
-            visible = playerOpen && now.track != null,
-            enter = slideInVertically(spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)) { it } + fadeIn(tween(150)),
-            exit = slideOutVertically(tween(280)) { it } + fadeOut(tween(280, 100)),
-        ) {
-            FullPlayer(nav, onClose = { playerOpen = false })
+        if ((playerOpen || card.moving) && now.track != null) PlayerCard(card, now.track?.coverUri) { onDrag ->
+            FullPlayer(nav, onClose = { closePlayer() }, onDrag = onDrag, onDragStop = { v -> if (card.shouldClose(v)) closePlayer() else scope.launch { card.settle() } },
+                hideCover = card.hero, onCoverFrame = { card.cover = it })
         }
         UpdateBanner(onUpdate)
     }
@@ -230,12 +295,14 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
  * the pill. A tap runs the same flight from the old tab to the new one.
  */
 @Composable
-private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit) {
+private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit, fold: Float, fullWidth: androidx.compose.ui.unit.Dp,
+                      onUnfold: () -> Unit, modifier: Modifier = Modifier) {
     var last by remember { mutableIntStateOf(maxOf(selected, 0)) }
     if (selected >= 0) last = selected
     val current by androidx.compose.runtime.rememberUpdatedState(last)
     val select by androidx.compose.runtime.rememberUpdatedState(onSelect)
     val pillAlpha by animateFloatAsState(if (selected >= 0) 1f else 0f, tween(200), label = "pill-alpha")
+    val waveIcon = rememberWaveIcon()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val lensX = remember { Animatable(0f) }
     val lift = remember { Animatable(0f) }
@@ -245,9 +312,16 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
     var busy by remember { mutableStateOf(false) }
     var gen by remember { mutableIntStateOf(0) }
     var placed by remember { mutableStateOf(false) }
-    val swell by animateFloatAsState(if (pressed) 1.04f else 1f, spring(dampingRatio = 0.72f, stiffness = 440f), label = "bar-swell")
+    val swell by animateFloatAsState(if (pressed) 1.04f else 1f, spring(dampingRatio = 0.72f, stiffness = 700f), label = "bar-swell")
+    // Android 13+: the lens really bends the icons under it (magnified in the middle, pulled in at the rim, with a
+    // touch of colour split there), as Liquid Glass does. Older versions just magnify them.
+    val refract = remember { if (Build.VERSION.SDK_INT >= 33) android.graphics.RuntimeShader(TAB_LENS) else null }
 
-    BoxWithConstraints(Modifier.fillMaxWidth().height(58.dp).graphicsLayer { scaleX = swell; scaleY = swell }.glass(backdrop, 29.dp).padding(5.dp)) {
+    // Folding, the capsule narrows to a circle at the left: the tabs fade out of it and the current one's icon fades in.
+    Box(modifier.width(androidx.compose.ui.unit.lerp(fullWidth, BAR, fold)).height(BAR).graphicsLayer { scaleX = swell; scaleY = swell }
+        .glass(backdrop, BAR / 2).then(if (fold > 0f) Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(BAR / 2)) else Modifier)) {
+    BoxWithConstraints(Modifier.wrapContentWidth(Alignment.Start, unbounded = true).requiredWidth(fullWidth).fillMaxHeight()
+        .graphicsLayer { alpha = (1f - fold * 1.8f).coerceIn(0f, 1f) }.padding(5.dp)) {
         val d = androidx.compose.ui.platform.LocalDensity.current
         val bw = with(d) { maxWidth.toPx() }; val bh = with(d) { maxHeight.toPx() }
         val w = bw / tabs.size
@@ -280,7 +354,7 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
                     tracker.addPosition(down.uptimeMillis, down.position)
                     scope.launch {
                         if (lift.value == 0f) lensX.snapTo(slot(current))
-                        lift.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 685f))
+                        lift.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 1200f))
                     }
                     var dragging = false
                     var x = down.position.x
@@ -301,17 +375,19 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
                     val i = (x / w).toInt().coerceIn(0, tabs.size - 1)
                     val tap = !dragging && i != current
                     select(i)
-                    // One continuous move: the flight, the stretch of a tap and the sinking each follow the last.
+                    // As in Apple Music: a quick hop to the tab, and the lens starts to sink back while still landing.
                     scope.launch {
                         if (tap) {
-                            stretch.animateTo(1.16f, tween(160, easing = androidx.compose.animation.core.FastOutSlowInEasing))
-                            if (gen == g) stretch.animateTo(1f, spring(dampingRatio = 0.68f, stiffness = 340f))
-                        } else stretch.animateTo(1f, spring(dampingRatio = 0.75f, stiffness = 440f))
+                            stretch.animateTo(1.14f, tween(100, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+                            if (gen == g) stretch.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 815f))
+                        } else stretch.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 815f))
                     }
                     scope.launch {
-                        lensX.animateTo(slot(i), spring(dampingRatio = 0.8f, stiffness = 305f))
+                        val fly = launch { lensX.animateTo(slot(i), spring(dampingRatio = 0.82f, stiffness = 685f)) }
+                        delay(if (tap) 160 else 120)
                         if (gen != g) return@launch
-                        lift.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 440f))
+                        lift.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 990f))
+                        fly.join()
                         if (gen == g) busy = false
                     }
                 }
@@ -322,14 +398,41 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
                 if (a > 0f) { val r = frame(); drawRoundRect(Accent, r.topLeft, r.size, androidx.compose.ui.geometry.CornerRadius(r.height / 2), alpha = a) }
             },
         ) {
-            // Grey icons, with the lens cut out of them.
-            TabIcons(
-                { i -> if (i == selected) androidx.compose.ui.graphics.lerp(Color.Black, Color(0xFFBDBDBD), lift.value) else Color(0xFFBDBDBD) },
-                Modifier.graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }.drawWithContent {
-                    drawContent()
-                    if (lift.value > 0f) { val r = frame(); drawPath(lensPath(r), Color.Black, alpha = lift.value, blendMode = androidx.compose.ui.graphics.BlendMode.DstOut) }
-                },
-            )
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                val l = lift.value
+                renderEffect = if (Build.VERSION.SDK_INT >= 33 && refract != null && l > 0f) {
+                    val r = frame()
+                    refract.setFloatUniform("center", r.center.x, r.center.y)
+                    refract.setFloatUniform("halfSize", r.width / 2, r.height / 2)
+                    refract.setFloatUniform("lift", l)
+                    refract.setFloatUniform("band", minOf(px(14f), r.height / 2))
+                    refract.setFloatUniform("depth", px(9f))
+                    refract.setFloatUniform("zoom", 1.22f)
+                    android.graphics.RenderEffect.createRuntimeShaderEffect(refract, "content").asComposeRenderEffect()
+                } else null
+            }) {
+                // Grey icons, with the lens cut out of them.
+                TabIcons(
+                    waveIcon,
+                    { i -> if (i == selected) androidx.compose.ui.graphics.lerp(Color.Black, Color(0xFFBDBDBD), lift.value) else Color(0xFFBDBDBD) },
+                    Modifier.graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }.drawWithContent {
+                        drawContent()
+                        if (lift.value > 0f) { val r = frame(); drawPath(lensPath(r), Color.Black, alpha = lift.value, blendMode = androidx.compose.ui.graphics.BlendMode.DstOut) }
+                    },
+                )
+                // Under the lens the icons are yellow and magnified.
+                TabIcons(
+                    waveIcon,
+                    { Accent },
+                    Modifier.drawWithContent {
+                        if (lift.value > 0f) clipPath(lensPath(frame())) { this@drawWithContent.drawContent() }
+                    }.graphicsLayer {
+                        alpha = lift.value; val z = if (refract == null) 1.2f else 1f; scaleX = z; scaleY = z
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (bw > 0f) frame().center.x / bw else 0.5f, 0.5f)
+                    },
+                    decorative = true,
+                )
+            }
             // The lens: clear glass with a bright rim and a soft highlight.
             Box(Modifier.fillMaxSize().drawBehind {
                 val l = lift.value
@@ -343,20 +446,9 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
                 drawPath(path, androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xBFFFFFFF), Color(0x1AFFFFFF), Color(0x80FFFFFF)), r.topLeft, r.bottomRight),
                     alpha = l, style = androidx.compose.ui.graphics.drawscope.Stroke(px(1.2f)))
             })
-            // Under the lens the icons are yellow and magnified.
-            TabIcons(
-                { Accent },
-                Modifier.drawWithContent {
-                    if (lift.value > 0f) clipPath(lensPath(frame())) { this@drawWithContent.drawContent() }
-                }.graphicsLayer {
-                    alpha = lift.value; scaleX = 1.2f; scaleY = 1.2f
-                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (bw > 0f) frame().center.x / bw else 0.5f, 0.5f)
-                },
-                decorative = true,
-            )
         }
         // For TalkBack: each tab is a button of its own.
-        Row(Modifier.fillMaxSize()) {
+        if (fold < 0.5f) Row(Modifier.fillMaxSize()) {
             tabs.forEachIndexed { i, tab ->
                 Box(Modifier.weight(1f).fillMaxHeight().semantics {
                     contentDescription = tab.title; this.selected = i == selected; role = Role.Tab
@@ -365,16 +457,170 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
             }
         }
     }
+    if (fold > 0f) {
+        TabIcon(current, Accent, waveIcon,
+            Modifier.align(Alignment.Center).size(24.dp).graphicsLayer { alpha = ((fold - 0.3f) / 0.7f).coerceIn(0f, 1f) })
+        // Folded, a tap unfolds the tabs.
+        Box(Modifier.matchParentSize().clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, null, onClick = onUnfold)
+            .semantics { contentDescription = "Вкладки"; role = Role.Button })
+    }
+    }
+}
+
+/** Where the player card is between the mini player (0) and the full screen (1), and the pull of a finger on it. */
+private class PlayerCardState(initial: Float) {
+    val progress = Animatable(initial)
+    val drag = Animatable(0f)
+    var mini = androidx.compose.ui.geometry.Rect.Zero
+    var miniCover = androidx.compose.ui.geometry.Rect.Zero
+    /** The big cover in the player's coordinates; null while the lyrics are open. */
+    var cover by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
+    var hero by mutableStateOf(false)
+    var moving by mutableStateOf(false)
+    var height = 0f
+    private var gen = 0
+
+    suspend fun open() {
+        val g = ++gen; moving = true
+        // Start moving only once the full player is laid out and drawn (it says where its cover is), so the
+        // first composition, which can take a moment, never eats the start of the motion.
+        var n = 0
+        while (cover == null && n++ < 20) androidx.compose.runtime.withFrameNanos { }
+        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+        if (g != gen) return
+        hero = cover != null && !miniCover.isEmpty
+        progress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 224f))
+        if (g == gen) { hero = false; moving = false }
+    }
+
+    suspend fun close() = kotlinx.coroutines.coroutineScope {
+        val g = ++gen; moving = true
+        hero = cover != null && !miniCover.isEmpty
+        launch { drag.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 247f)) }
+        progress.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 247f))
+        if (g == gen) { hero = false; moving = false; cover = null }
+    }
+
+    fun shouldClose(velocity: Float) = drag.value > height * 0.18f || velocity > 2400f
+    suspend fun settle() = drag.animateTo(0f, spring(dampingRatio = 0.75f, stiffness = 400f))
+}
+
+/**
+ * The full player as a card over everything: it grows out of the mini player into the whole screen and shrinks back
+ * into it, the cover flying between the two places; pulled down, it follows the finger. The mini player and the tabs
+ * stay underneath the whole time, so nothing pops in when it closes.
+ */
+@Composable
+private fun PlayerCard(card: PlayerCardState, coverUri: String?, content: @Composable (onDrag: (Float) -> Unit) -> Unit) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val d = androidx.compose.ui.platform.LocalDensity.current
+        val w = with(d) { maxWidth.toPx() }; val h = with(d) { maxHeight.toPx() }
+        card.height = h
+        fun frame(): androidx.compose.ui.geometry.Rect {
+            val p = card.progress.value
+            val start = if (card.mini.isEmpty) androidx.compose.ui.geometry.Rect(16f * d.density, h - 150f * d.density, w - 16f * d.density, h - 86f * d.density) else card.mini
+            val end = androidx.compose.ui.geometry.Rect(0f, card.drag.value, w, h + card.drag.value)
+            return androidx.compose.ui.geometry.lerp(start, end, p)
+        }
+        fun radius(): Float {
+            val p = card.progress.value
+            return if (p >= 1f && card.drag.value == 0f) 0f else androidx.compose.ui.util.lerp(22f, 28f, p) * d.density
+        }
+        // Dims what is behind as the card grows.
+        Box(Modifier.fillMaxSize().drawBehind {
+            drawRect(Color.Black, alpha = 0.5f * card.progress.value * (1f - card.drag.value / h).coerceIn(0f, 1f))
+        })
+        // The card: dark glass at first, the player fading in over it, clipped to the card's rounded rectangle.
+        Box(Modifier.fillMaxSize().drawWithContent {
+            val r = frame(); val path = androidx.compose.ui.graphics.Path().apply {
+                addRoundRect(androidx.compose.ui.geometry.RoundRect(r, androidx.compose.ui.geometry.CornerRadius(radius())))
+            }
+            clipPath(path) {
+                drawRect(Color(0xFF1C1C1E), alpha = (card.progress.value / 0.25f).coerceIn(0f, 1f))
+                this@drawWithContent.drawContent()
+            }
+        }) {
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                val r = frame()
+                translationX = r.left; translationY = r.top
+                alpha = ((card.progress.value - 0.12f) / 0.5f).coerceIn(0f, 1f)
+            }) {
+                content { dy -> scope.launch { card.drag.snapTo((card.drag.value + dy).coerceAtLeast(0f)) } }
+            }
+        }
+        // The cover flying between the mini player and the full player.
+        // Composed as soon as the player is, so it is ready the moment it has to fly; visible only in flight.
+        val target = card.cover
+        if (target != null && !target.isEmpty) {
+            val tw = with(d) { target.width.toDp() }; val th = with(d) { target.height.toDp() }
+            Box(Modifier.size(tw, th).graphicsLayer {
+                val r = frame(); val p = card.progress.value
+                val to = target.translate(r.left, r.top)
+                alpha = if (card.hero && !card.miniCover.isEmpty) 1f else 0f
+                val now = androidx.compose.ui.geometry.lerp(if (card.miniCover.isEmpty) to else card.miniCover, to, p)
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
+                translationX = now.left; translationY = now.top
+                scaleX = now.width / target.width; scaleY = now.height / target.height
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(androidx.compose.ui.util.lerp(14f, 16f, p) * d.density / scaleX)
+                clip = true
+            }) {
+                io.github.mag1c3r.ymuc.client.ui.Cover(coverUri, tw, radius = 0.dp, modifier = Modifier.fillMaxSize())
+            }
+        }
+    }
 }
 
 @Composable
-private fun TabIcons(tint: (Int) -> Color, modifier: Modifier, decorative: Boolean = true) {
+private fun TabIcons(waveIcon: WaveIcon, tint: (Int) -> Color, modifier: Modifier, decorative: Boolean = true) {
     Row(modifier.fillMaxSize().clearAndSetSemantics {}) {
-        tabs.forEachIndexed { i, tab ->
+        tabs.forEachIndexed { i, _ ->
             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                Icon(ImageVector.vectorResource(tab.icon), null, tint = tint(i), modifier = Modifier.size(24.dp))
+                TabIcon(i, tint(i), waveIcon, Modifier.size(24.dp))
             }
         }
+    }
+}
+
+/** A tab's icon. The wave tab's bars are drawn, so they can dance while the wave plays. */
+@Composable
+private fun TabIcon(i: Int, tint: Color, waveIcon: WaveIcon, modifier: Modifier) {
+    if (i == 0) androidx.compose.foundation.Canvas(modifier) { drawWaveIcon(tint, waveIcon) }
+    else Icon(ImageVector.vectorResource(tabs[i].icon), null, tint = tint, modifier = modifier)
+}
+
+/** One clock for every copy of the wave tab icon (grey, under the lens, folded), so the copies move as one. */
+private class WaveIcon(val time: androidx.compose.runtime.State<Float>, val motion: androidx.compose.runtime.State<Float>)
+
+@Composable
+private fun rememberWaveIcon(): WaveIcon {
+    val player = App.instance.player
+    val active by player.wave.active.collectAsState()
+    val now by player.state.collectAsState()
+    val playing = active && now.playing
+    val time = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val motion = animateFloatAsState(if (playing) 1f else 0f, spring(dampingRatio = 0.7f, stiffness = 300f), label = "wave-icon")
+    LaunchedEffect(playing) {
+        if (!playing) return@LaunchedEffect
+        var last = 0L
+        while (true) androidx.compose.runtime.withFrameNanos { n -> if (last != 0L) time.floatValue += (n - last) / 1e9f; last = n }
+    }
+    return remember { WaveIcon(time, motion) }
+}
+
+// Bar heights of ic_tab_wave in its 24-unit box: the icon at rest.
+private val WAVE_REST = floatArrayOf(5f, 12f, 18.4f, 10.4f, 4f)
+
+/** Draws ic_tab_wave; while the wave plays each bar rises and falls at its own pace, like the bars on the Wave tab. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawWaveIcon(color: Color, icon: WaveIcon) {
+    val u = size.minDimension / 24f
+    val left = (size.width - 24f * u) / 2
+    val t = icon.time.value; val m = icon.motion.value
+    for (i in 0 until 5) {
+        val live = 4f + 16f * kotlin.math.abs(kotlin.math.sin(t * (2.1f + i * 0.37f) + i * 1.3f))
+        val h = (WAVE_REST[i] + (live - WAVE_REST[i]) * m) * u
+        drawRoundRect(color, androidx.compose.ui.geometry.Offset(left + (1.8f + i * 4.4f) * u, center.y - h / 2),
+            androidx.compose.ui.geometry.Size(2.8f * u, h), androidx.compose.ui.geometry.CornerRadius(1.4f * u))
     }
 }
 
@@ -389,5 +635,38 @@ private fun squash(x: Float, width: Float, height: Float, lo: Float, hi: Float):
     val squeeze = 1f - w / width
     return Triple(if (x < (lo + hi) / 2) lo + w / 2 else hi - w / 2, w, height * (1f + squeeze * 0.2f))
 }
+
+// The tab lens (a capsule at center, halfSize). Inside it the icons are magnified; near its rim the sample point
+// moves outwards, so the rim shows what lies just past it bent in, with red and blue moving a little more and less.
+private const val TAB_LENS = """
+uniform shader content;
+uniform float2 center;
+uniform float2 halfSize;
+uniform float lift;
+uniform float band;
+uniform float depth;
+uniform float zoom;
+
+float sdf(float2 p) {
+    float r = min(halfSize.x, halfSize.y);
+    float2 q = abs(p - center) - (halfSize - r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+half4 main(float2 coord) {
+    float d = sdf(coord);
+    if (d > 0.0) return content.eval(coord);
+    float2 base = center + (coord - center) / mix(1.0, zoom, lift);
+    float t = clamp(1.0 + d / band, 0.0, 1.0);
+    float k = t * t;
+    float2 n = float2(sdf(coord + float2(1.0, 0.0)) - sdf(coord - float2(1.0, 0.0)), sdf(coord + float2(0.0, 1.0)) - sdf(coord - float2(0.0, 1.0)));
+    n = n / max(length(n), 0.0001);
+    float2 disp = n * k * depth * lift;
+    half4 g = content.eval(base + disp);
+    half4 r = content.eval(base + disp * 1.25);
+    half4 b = content.eval(base + disp * 0.75);
+    return half4(r.r, g.g, b.b, max(g.a, max(r.a, b.a)));
+}
+"""
 
 private val androidx.navigation.NavDestination.hierarchy get() = generateSequence(this) { it.parent }
