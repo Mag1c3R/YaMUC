@@ -68,8 +68,12 @@ class PlayerController(private val context: Context, private val app: App) {
             c.addListener(object : Player.Listener {
                 override fun onEvents(player: Player, events: Player.Events) = update()
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) direction = 1
-                    waveTransition(mediaItem?.mediaId, reason)
+                    // A crossfade or automix hands playback to the other deck: that is a track finishing, too.
+                    val mixed = mediaItem?.mediaId != null && app.transitions.handedTo == mediaItem.mediaId
+                    if (mixed) app.transitions.handedTo = null
+                    val why = if (mixed) Player.MEDIA_ITEM_TRANSITION_REASON_AUTO else reason
+                    if (why == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) direction = 1
+                    waveTransition(mediaItem?.mediaId, why)
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     _error.value = error.cause?.message ?: error.message ?: "Не удалось воспроизвести"

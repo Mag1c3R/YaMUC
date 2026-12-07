@@ -1,6 +1,7 @@
 package io.github.mag1c3r.ymuc.client.player
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.util.Log
@@ -9,7 +10,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -29,29 +33,51 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var equalizer: Equalizer? = null
     private val scope = MainScope()
+    private var mixer: Mixer? = null
+
+    /** A player whose audio goes through its own bass knob (for the automix). */
+    private fun deck(app: App, attributes: AudioAttributes, focus: Boolean): Deck {
+        val bass = BassFilter()
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                DefaultAudioSink.Builder(context)
+                    .setAudioProcessorChain(DefaultAudioSink.DefaultAudioProcessorChain(bass))
+                    // Tempo changes take effect at once, which the beat matching needs.
+                    .setEnableAudioTrackPlaybackParams(true)
+                    .build()
+        }
+        val player = ExoPlayer.Builder(this, renderers)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(TrackDataSource.Factory(app)))
+            .setAudioAttributes(attributes, focus)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+        return Deck(player, bass)
+    }
 
     override fun onCreate() {
         super.onCreate()
         val app = application as App
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(TrackDataSource.Factory(app)))
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
+        val attributes = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+        val main = deck(app, attributes, focus = true)
+        val player = main.player
+        // The second deck plays into the same audio session, so the equalizer covers both.
+        val spare = deck(app, attributes, focus = false).also { it.player.setAudioSessionId(player.audioSessionId) }
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         session = MediaSession.Builder(this, player).setSessionActivity(open).build()
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_stat_music) })
 
         attachEqualizer(player.audioSessionId)
-        player.addListener(object : Player.Listener {
+        val listener = object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) = attachEqualizer(audioSessionId)
             override fun onEvents(player: Player, events: Player.Events) {
                 if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_MEDIA_METADATA_CHANGED))
                     PlayerWidget.render(this@PlaybackService)
             }
-        })
+        }
+        player.addListener(listener)
+        mixer = Mixer(app, session!!, main, spare, attributes, listOf(listener))
         scope.launch { app.equalizer.state.collect(::applyEqualizer) }
     }
 
@@ -87,6 +113,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         scope.cancel()
+        mixer?.release(); mixer = null
         runCatching { equalizer?.release() }; equalizer = null
         session?.run { player.release(); release() }
         session = null

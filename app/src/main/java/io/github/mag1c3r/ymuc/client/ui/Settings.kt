@@ -61,6 +61,7 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
     var tick by remember { mutableIntStateOf(0) }
     var licenses by remember { mutableStateOf(false) }
     var qualityDialog by remember { mutableStateOf<String?>(null) }
+    var transitionDialog by remember { mutableStateOf(false) }
     // Re-read «Работа в фоне» after the system dialog closes.
     var resumes by remember { mutableIntStateOf(0) }
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
@@ -116,6 +117,9 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         Line("Эквалайзер", if (eq.enabled) "Включён · " + (io.github.mag1c3r.ymuc.client.data.EqualizerSettings.PRESETS.firstOrNull { it.id == eq.preset }?.title ?: "свой") else "Выключен",
             "Настроить") { nav.navigate("equalizer") }
 
+        val transition by app.transitions.mode.collectAsState()
+        Line("Переход между треками", transition.title, "Изменить") { transitionDialog = true }
+
         Group("Хранилище")
         key(tick) {
             Line("Кэш прослушанного", "${formatSize(app.cacheSize())} · до 1 ГБ, недавние треки играют без интернета", "Очистить") { app.clearCache(); tick++ }
@@ -162,6 +166,26 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
             },
         )
     }
+    if (transitionDialog) AlertDialog(
+        onDismissRequest = { transitionDialog = false },
+        confirmButton = { TextButton(onClick = { transitionDialog = false }) { Text("Готово", color = Accent) } },
+        title = { Text("Переход между треками") },
+        text = {
+            Column {
+                io.github.mag1c3r.ymuc.client.player.Transition.entries.forEach { t ->
+                    Row(Modifier.fillMaxWidth().clickable { app.transitions.setMode(t); transitionDialog = false }.padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = t == app.transitions.mode.value, onClick = null, colors = RadioButtonDefaults.colors(selectedColor = Accent))
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(t.title, fontSize = 16.sp)
+                            Text(t.subtitle, color = Muted, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        },
+    )
     if (licenses) AlertDialog(
         onDismissRequest = { licenses = false },
         confirmButton = { TextButton(onClick = { licenses = false }) { Text("Закрыть", color = Accent) } },

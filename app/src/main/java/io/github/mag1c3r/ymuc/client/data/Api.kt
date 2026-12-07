@@ -35,7 +35,13 @@ class Api(private val auth: Auth) {
         .url(if (path.startsWith("https://")) path else BASE + path)
         .header("X-Yandex-Music-Client", CLIENT)
         .header("Accept-Language", "ru")
-        .apply { auth.token?.let { header("Authorization", "OAuth $it") } }
+        .apply {
+            val token = auth.token
+            if (token != null) header("Authorization", "OAuth $token")
+            // Without an account Yandex wants to know the device for its landing lists (new releases, playlists).
+            else header("X-Yandex-Music-Device", "os=Android; os_version=${android.os.Build.VERSION.RELEASE}; manufacturer=${android.os.Build.MANUFACTURER}; " +
+                "model=${android.os.Build.MODEL}; clid=0; device_id=$DEVICE; uuid=$DEVICE")
+        }
 
     private suspend fun call(req: Request): JSONObject = withContext(Dispatchers.IO) {
         http.newCall(req).execute().use { r ->
@@ -107,6 +113,29 @@ class Api(private val auth: Auth) {
         }
         val byId = out.associateBy { it.id }
         return ids.mapNotNull { byId[it] }
+    }
+
+    /** Yandex's «Новые релизы»: albums and singles out this week. */
+    suspend fun newReleases(limit: Int = 40): List<Album> {
+        val ids = get("landing3/new-releases").getJSONObject("result").optJSONArray("newReleases")
+        val list = if (ids == null) emptyList() else (0 until ids.length()).map { ids.opt(it).toString() }
+        return albums(list.take(limit))
+    }
+
+    /** Albums by id, in the order asked. */
+    suspend fun albums(ids: List<String>): List<Album> {
+        if (ids.isEmpty()) return emptyList()
+        val found = post("albums", mapOf("album-ids" to ids.joinToString(","))).optJSONArray("result").objects().mapNotNull(::parseAlbum)
+        val byId = found.associateBy { it.id }
+        return ids.distinct().mapNotNull { byId[it] }
+    }
+
+    /** Yandex's «Популярные плейлисты», made by its editors. */
+    suspend fun popularPlaylists(limit: Int = 30): List<Playlist> {
+        val refs = get("landing3/new-playlists").getJSONObject("result").optJSONArray("newPlaylists").objects()
+            .map { "${it.opt("uid")}:${it.opt("kind")}" }.take(limit)
+        if (refs.isEmpty()) return emptyList()
+        return post("playlists/list", mapOf("playlistIds" to refs.joinToString(","))).optJSONArray("result").objects().mapNotNull(::parsePlaylist)
     }
 
     suspend fun chart(): List<Track> =
@@ -204,6 +233,8 @@ class Api(private val auth: Auth) {
     companion object {
         const val BASE = "https://api.music.yandex.net/"
         const val CLIENT = "YandexMusicAndroid/24023621"
+        /** A random id for this run of the app, sent only while signed out. */
+        private val DEVICE = java.util.UUID.randomUUID().toString().replace("-", "")
         private const val SALT = "XGRlBW9FXlekgbPrRHuSiA"
         /** Key the Yandex Music apps sign lyrics requests with. */
         private const val LYRICS_KEY = "p93jhgh689SBReK6ghtw62"

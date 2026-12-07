@@ -36,6 +36,7 @@ import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,6 +53,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.outlined.ArrowCircleDown
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
@@ -87,12 +93,20 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -281,7 +295,7 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
                     if (now.buffering) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(36.dp))
                     PressButton(onClick = { app.player.toggle() }) { PlayPauseIcon(now.playing, Color.White, 28.dp) }
                 }
-                if (!compact) PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Следующий", tint = Color.White) }
+                if (!compact) PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(PlayerIcons.Forward, "Следующий", tint = Color.White, modifier = Modifier.size(26.dp)) }
             }
         }
     }
@@ -317,9 +331,24 @@ fun FullPlayer(
     val app = App.instance
     val now by app.player.state.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
-    val track = now.track ?: run { onClose(); return }
-    val (position, duration) = rememberProgress()
+    val playingTrack = now.track ?: run { onClose(); return }
+    val (playingPosition, playingDuration) = rememberProgress()
+    val anyMix by app.transitions.mix.collectAsState()
+    // A crossfade is shown like any change of track: only an automix has its own picture.
+    val mix = anyMix?.takeIf { it.kind == io.github.mag1c3r.ymuc.client.player.Transition.AUTOMIX }
+    val mixing = mix?.phase == io.github.mag1c3r.ymuc.client.player.Mix.Phase.MIXING
+    // From the swap on, the screen shows the next track: its cover, title and place in it.
+    val nextShown = mix?.takeIf { mixing && it.swapped }
+    val track = nextShown?.next ?: playingTrack
+    val position = nextShown?.nextPositionMs ?: playingPosition
+    val duration = nextShown?.nextDurationMs ?: playingDuration
+    // «Далее» shows up only for an automix, 20 seconds before it starts, and goes away once the mix is over.
+    val upNext = mix?.takeIf { m ->
+        mixing || (m.phase == io.github.mag1c3r.ymuc.client.player.Mix.Phase.READY && m.startMs - playingPosition <= 20_000)
+    }
     val tint = rememberCoverTint(track.coverUri)
+    // The playing track's beats: the cover and the play button pulse on them together.
+    val beat by rememberBeat(playingTrack.id, now.playing)
     val density = LocalDensity.current
     val root = remember { arrayOfNulls<LayoutCoordinates>(1) }
     var lyricsOpen by rememberSaveable { mutableStateOf(false) }
@@ -387,14 +416,17 @@ fun FullPlayer(
                                         },
                                     )
                                     .graphicsLayer {
-                                        scaleX = coverScale; scaleY = coverScale
+                                        val b = 1f + 0.01f * beat
+                                        scaleX = coverScale * b; scaleY = coverScale * b
                                         translationX = coverX
                                         rotationZ = coverX / coverWidth * 6f
                                         alpha = if (hideCover) 0f else 1f
                                     }
                                     .onGloballyPositioned { c -> root[0]?.takeIf { it.isAttached }?.let { onCoverFrame(it.localBoundingBoxOf(c)) } },
                             ) {
-                                AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "cover", modifier = Modifier.fillMaxSize()) { t ->
+                                AnimatedContent(track, transitionSpec = {
+                                    if (nextShown != null) fadeIn(tween(900)) togetherWith fadeOut(tween(900)) else trackSlide()
+                                }, contentKey = { it.id }, label = "cover", modifier = Modifier.fillMaxSize()) { t ->
                                     Box(Modifier.fillMaxSize().shadow(24.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black, spotColor = Color.Black)) {
                                         Cover(t.coverUri, 600.dp, radius = 16.dp, modifier = Modifier.fillMaxSize())
                                     }
@@ -410,7 +442,8 @@ fun FullPlayer(
                         Row { Cover(track.coverUri, 52.dp, radius = 8.dp); Spacer(Modifier.width(12.dp)) }
                     }
                     AnimatedContent(track, transitionSpec = {
-                        (fadeIn(tween(250, 80)) + slideInVertically(tween(250, 80)) { it / 3 }) togetherWith fadeOut(tween(120))
+                        if (nextShown != null) fadeIn(tween(700, 200)) togetherWith fadeOut(tween(500))
+                        else (fadeIn(tween(250, 80)) + slideInVertically(tween(250, 80)) { it / 3 }) togetherWith fadeOut(tween(120))
                     }, contentKey = { it.id }, label = "title", modifier = Modifier.weight(1f)) { t ->
                         Column {
                             Text(t.fullTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1,
@@ -435,10 +468,17 @@ fun FullPlayer(
                 var seeking by remember { mutableStateOf(false) }
                 var seekValue by remember { mutableFloatStateOf(0f) }
                 val fraction = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+                // While the tracks are being mixed the bar is tinted from yellow to red (not before): on the old
+                // track from where the mix starts to its very end, on the new one from its start to where the mix ends.
+                val zone = mix?.takeIf { mixing && duration > 0 }?.let { m ->
+                    if (nextShown != null) 0f..(m.nextEndMs.toFloat() / duration).coerceIn(0f, 1f)
+                    else (m.startMs.toFloat() / duration).coerceIn(0f, 1f)..1f
+                }
                 SeekBar(
                     value = if (seeking) seekValue else fraction,
-                    onChange = { seeking = true; seekValue = it },
-                    onDone = { app.player.seek((seekValue * duration).toLong()); seeking = false },
+                    zone = zone,
+                    onChange = { if (!mixing) { seeking = true; seekValue = it } },
+                    onDone = { if (seeking) app.player.seek((seekValue * duration).toLong()); seeking = false },
                 )
                 Row(Modifier.fillMaxWidth()) {
                     Text(formatDuration(if (seeking) (seekValue * duration).toLong() else position).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
@@ -448,21 +488,32 @@ fun FullPlayer(
                 Spacer(Modifier.height(12.dp))
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    ModeButton(Icons.Filled.Shuffle, if (now.shuffle) "Перемешивание включено" else "Перемешать", now.shuffle) { app.player.toggleShuffle() }
-                    PressButton(onClick = { app.player.previous() }, size = 60.dp) { Icon(Icons.Filled.SkipPrevious, "Предыдущий", modifier = Modifier.size(38.dp)) }
-                    PlayButton(now.playing, now.buffering) { app.player.toggle() }
-                    PressButton(onClick = { app.player.next() }, enabled = now.hasNext, size = 60.dp) { Icon(Icons.Filled.SkipNext, "Следующий", modifier = Modifier.size(38.dp)) }
+                    ModeButton(PlayerIcons.Shuffle, if (now.shuffle) "Перемешивание включено" else "Перемешать", now.shuffle) { app.player.toggleShuffle() }
+                    PressButton(onClick = { app.player.previous() }, size = 60.dp) { Icon(PlayerIcons.Backward, "Предыдущий", modifier = Modifier.size(44.dp)) }
+                    PlayButton(now.playing, now.buffering, mix?.takeIf { mixing }?.progress, beat = { beat }) { app.player.toggle() }
+                    PressButton(onClick = { app.player.next() }, enabled = now.hasNext, size = 60.dp) { Icon(PlayerIcons.Forward, "Следующий", modifier = Modifier.size(44.dp)) }
                     ModeButton(
-                        if (now.repeat == Player.REPEAT_MODE_ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                        if (now.repeat == Player.REPEAT_MODE_ONE) PlayerIcons.RepeatOne else PlayerIcons.Repeat,
                         when (now.repeat) { Player.REPEAT_MODE_ONE -> "Повтор трека"; Player.REPEAT_MODE_ALL -> "Повтор списка"; else -> "Повтор выключен" },
                         now.repeat != Player.REPEAT_MODE_OFF,
                     ) { app.player.cycleRepeat() }
                 }
-                Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ActionPill(Icons.Filled.Lyrics, "Текст", lyricsOpen, Modifier.weight(1f)) { lyricsOpen = !lyricsOpen }
-                    ActionPill(Icons.Filled.QueueMusic, "Очередь", false, Modifier.weight(1f)) { queueOpen = true }
-                    DownloadPill(track, downloads.any { it.id == track.id }, Modifier.weight(1f))
+                Spacer(Modifier.height(8.dp))
+                // The buttons sit at the bottom; when «Далее» comes up under them it lifts them, and they drop back
+                // after the mix. The space is kept for it, so nothing above moves.
+                Box(Modifier.fillMaxWidth().heightIn(min = 118.dp), contentAlignment = Alignment.BottomCenter) {
+                    Column {
+                        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ActionPill(PlayerIcons.QuoteBubble, "Текст", lyricsOpen, Modifier.weight(1f)) { lyricsOpen = !lyricsOpen }
+                            ActionPill(Icons.AutoMirrored.Filled.FormatListBulleted, "Очередь", false, Modifier.weight(1f)) { queueOpen = true }
+                            DownloadPill(track, downloads.any { it.id == track.id }, Modifier.weight(1f))
+                        }
+                        AnimatedVisibility(upNext != null, enter = expandVertically(tween(450)) + fadeIn(tween(450, 150)), exit = fadeOut(tween(250)) + shrinkVertically(tween(450, 150))) {
+                            var last by remember { mutableStateOf(upNext) }
+                            if (upNext != null) last = upNext
+                            last?.let { UpNextCard(it, playingPosition) { queueOpen = true } }
+                        }
+                    }
                 }
             }
         }
@@ -472,12 +523,17 @@ fun FullPlayer(
 
 /** The player's seek bar, drawn by hand so the thumb is centred on the end of the filled part. */
 @Composable
-private fun SeekBar(value: Float, onChange: (Float) -> Unit, onDone: () -> Unit) {
+private fun SeekBar(value: Float, zone: ClosedFloatingPointRange<Float>? = null, onChange: (Float) -> Unit, onDone: () -> Unit) {
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     val done by androidx.compose.runtime.rememberUpdatedState(onDone)
     var touching by remember { mutableStateOf(false) }
     val thumb by animateDpAsState(if (touching) 18.dp else 12.dp, label = "thumb")
     val line by animateDpAsState(if (touching) 8.dp else 4.dp, label = "track")
+    // The mix zone fades in when the mix starts and out after it, staying where it was while it fades.
+    val zoneAlpha by animateFloatAsState(if (zone != null) 1f else 0f, tween(600), label = "zone")
+    val lastZone = remember { arrayOfNulls<ClosedFloatingPointRange<Float>>(1) }
+    if (zone != null) lastZone[0] = zone
+    val shownZone = zone ?: lastZone[0]?.takeIf { zoneAlpha > 0f }
     Box(
         Modifier.fillMaxWidth().height(32.dp)
             .semantics {
@@ -504,7 +560,11 @@ private fun SeekBar(value: Float, onChange: (Float) -> Unit, onDone: () -> Unit)
                 val pad = 9.dp.toPx(); val w = size.width - 2 * pad; val cy = size.height / 2
                 val x = pad + w * value; val th = line.toPx(); val r = thumb.toPx() / 2
                 drawLine(Color.White.copy(alpha = 0.18f), Offset(pad, cy), Offset(pad + w, cy), th, StrokeCap.Round)
+                val z0 = shownZone?.let { pad + w * it.start }; val z1 = shownZone?.let { pad + w * it.endInclusive }
+                val mixBrush = if (z0 != null && z1 != null && z1 > z0) Brush.horizontalGradient(listOf(Accent, MixRed), z0, z1) else null
+                if (mixBrush != null) drawLine(mixBrush, Offset(z0!!, cy), Offset(z1!!, cy), th, StrokeCap.Round, alpha = 0.45f * zoneAlpha)
                 drawLine(Accent, Offset(pad, cy), Offset(x, cy), th, StrokeCap.Round)
+                if (mixBrush != null && x > z0!!) drawLine(mixBrush, Offset(z0, cy), Offset(minOf(x, z1!!), cy), th, StrokeCap.Round, alpha = zoneAlpha)
                 drawCircle(Color.Black.copy(alpha = 0.3f), r + 1.dp.toPx(), Offset(x, cy + 1.dp.toPx()))
                 drawCircle(Color.White, r, Offset(x, cy))
             },
@@ -519,18 +579,15 @@ private fun ActionPill(icon: ImageVector, label: String, active: Boolean, modifi
 
 @Composable
 private fun PillBox(label: String, active: Boolean, modifier: Modifier, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
-    val bg by animateColorAsState(if (active) Accent else Color.White.copy(alpha = 0.08f), tween(220), label = "pill-bg")
-    val fg by animateColorAsState(if (active) Color.Black else Color.White, tween(220), label = "pill-fg")
+    // Just the icon, as asked: no caption, no plate. Turned on, it is yellow.
+    val fg by animateColorAsState(if (active) Accent else Color.White, tween(220), label = "pill-fg")
     val interaction = remember { MutableInteractionSource() }
-    Column(
-        modifier.pressScale(interaction, 0.94f).clip(RoundedCornerShape(18.dp)).background(bg).clickable(interaction, ripple(), onClick = onClick)
-            .padding(vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { icon(fg) }
-        Spacer(Modifier.height(4.dp))
-        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    }
+    Box(
+        modifier.height(44.dp).pressScale(interaction, 0.88f)
+            .clickable(interaction, ripple(bounded = false, radius = 24.dp), onClick = onClick)
+            .semantics { contentDescription = label; role = Role.Button },
+        contentAlignment = Alignment.Center,
+    ) { Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { icon(fg) } }
 }
 
 /** «Скачать»: shows the download's progress, «Скачано» once it is kept; a tap on that offers to remove it. */
@@ -557,7 +614,7 @@ private fun DownloadPill(track: Track, downloaded: Boolean, modifier: Modifier =
             val p by animateFloatAsState(s.progress, tween(200), label = "dl-progress")
             CircularProgressIndicator(progress = { p }, color = fg, trackColor = fg.copy(alpha = 0.2f), strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
         } else {
-            Icon(if (downloaded) Icons.Filled.DownloadDone else Icons.Filled.Download, null, tint = fg, modifier = Modifier.size(24.dp))
+            Icon(if (downloaded) Icons.Filled.CheckCircle else Icons.Outlined.ArrowCircleDown, null, tint = fg, modifier = Modifier.size(26.dp))
         }
     }
     if (confirm) AlertDialog(
@@ -571,16 +628,79 @@ private fun DownloadPill(track: Track, downloaded: Boolean, modifier: Modifier =
 }
 
 @Composable
-private fun PlayButton(playing: Boolean, buffering: Boolean, onClick: () -> Unit) {
+private fun PlayButton(playing: Boolean, buffering: Boolean, mixProgress: Float? = null, beat: () -> Float = { 0f }, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.88f else 1f, Bouncy, label = "play-press")
-    Box(contentAlignment = Alignment.Center) {
+    val ring by animateFloatAsState(if (mixProgress != null) 1f else 0f, tween(400), label = "mix-ring")
+    // While tracks are being mixed the button steps back, and the ring runs around it.
+    val shrink by animateFloatAsState(if (mixProgress != null) 0.8f else 1f, spring(dampingRatio = 0.7f, stiffness = 300f), label = "mix-shrink")
+    var lastProgress by remember { mutableFloatStateOf(0f) }
+    if (mixProgress != null) lastProgress = mixProgress
+    // A fixed size: the ring and the spinner appear around the button without moving anything.
+    Box(Modifier.size(86.dp), contentAlignment = Alignment.Center) {
         if (buffering) CircularProgressIndicator(color = Accent, strokeWidth = 3.dp, modifier = Modifier.size(84.dp))
+        // While tracks are being mixed a yellow-to-pink ring fills around the button.
+        if (ring > 0f) Canvas(Modifier.size(86.dp).graphicsLayer { alpha = ring }) {
+            val stroke = 3.dp.toPx()
+            val inset = stroke / 2
+            val arcSize = androidx.compose.ui.geometry.Size(size.width - stroke, size.height - stroke)
+            drawArc(Color.White.copy(alpha = 0.14f), 0f, 360f, false, Offset(inset, inset), arcSize, style = Stroke(stroke))
+            drawArc(Brush.sweepGradient(listOf(Accent, MixPink, MixRed, Accent)), -90f, 360f * lastProgress, false, Offset(inset, inset), arcSize,
+                style = Stroke(stroke, cap = StrokeCap.Round))
+            // A white dot leads the ring.
+            val a = Math.toRadians((-90f + 360f * lastProgress).toDouble())
+            val r = (size.width - stroke) / 2
+            drawCircle(Color.White, stroke * 1.2f, Offset(size.width / 2 + r * kotlin.math.cos(a).toFloat(), size.height / 2 + r * kotlin.math.sin(a).toFloat()))
+        }
         Box(
-            Modifier.size(72.dp).graphicsLayer { scaleX = scale; scaleY = scale }.shadow(10.dp, CircleShape, spotColor = Accent)
+            // It pulses a little on each beat, together with the cover.
+            Modifier.size(72.dp).graphicsLayer { val b = (1f + 0.03f * beat()) * shrink; scaleX = scale * b; scaleY = scale * b }.shadow(10.dp, CircleShape, spotColor = Accent)
                 .clip(CircleShape).background(Accent).clickable(interaction, ripple(color = Color.Black), onClick = onClick),
             contentAlignment = Alignment.Center,
         ) { PlayPauseIcon(playing, Color.Black, 40.dp) }
+    }
+}
+
+private val MixPink = Color(0xFFFF5FA2)
+private val MixRed = Color(0xFFFF3B3B)
+
+/** «Далее»: what plays next and how the transition into it is going. */
+@Composable
+private fun UpNextCard(mix: io.github.mag1c3r.ymuc.client.player.Mix, position: Long, onClick: () -> Unit) {
+    val status = when (mix.phase) {
+        io.github.mag1c3r.ymuc.client.player.Mix.Phase.PREPARING -> "Далее · YaMUC готовит переход"
+        io.github.mag1c3r.ymuc.client.player.Mix.Phase.READY -> {
+            val left = ((mix.startMs - position).coerceAtLeast(0) + 999) / 1000
+            "Далее · переход через ${left / 60}:${(left % 60).toString().padStart(2, '0')}"
+        }
+        io.github.mag1c3r.ymuc.client.player.Mix.Phase.MIXING ->
+            (if (mix.ramping) "Сводим темп · " else "Смешиваем · ") + mix.label.ifEmpty { "Бас-свап эквалайзером" }
+    }
+    val progress by animateFloatAsState(if (mix.phase == io.github.mag1c3r.ymuc.client.player.Mix.Phase.MIXING) mix.progress else 0f, tween(120), label = "mix-line")
+    Box(
+        Modifier.padding(top = 4.dp, bottom = 8.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.08f)).clickable(onClick = onClick)
+            .drawBehind {
+                if (progress > 0f) {
+                    val h = 2.dp.toPx()
+                    drawRect(Brush.horizontalGradient(listOf(Accent, MixPink), 0f, size.width), Offset(0f, size.height - h),
+                        androidx.compose.ui.geometry.Size(size.width * progress, h))
+                }
+            }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Cover(mix.next.coverUri, 40.dp, radius = 8.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                AnimatedContent(status.substringBefore(" через"), transitionSpec = { fadeIn(tween(250)) togetherWith fadeOut(tween(150)) }, label = "mix-status") { _ ->
+                    Text(status, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(mix.next.fullTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Filled.GraphicEq, null, tint = if (mix.phase == io.github.mag1c3r.ymuc.client.player.Mix.Phase.MIXING) MixPink else Color.White.copy(alpha = 0.5f),
+                modifier = Modifier.size(20.dp))
+        }
     }
 }

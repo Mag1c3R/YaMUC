@@ -31,11 +31,13 @@ class App : Application() {
     lateinit var api: Api; private set
     lateinit var restore: Restore; private set
     lateinit var downloads: Downloads; private set
+    lateinit var network: io.github.mag1c3r.ymuc.client.data.Network; private set
     lateinit var player: PlayerController; private set
     lateinit var mediaCache: SimpleCache; private set
     lateinit var cacheFactory: CacheDataSource.Factory; private set
     lateinit var lyrics: io.github.mag1c3r.ymuc.client.data.LyricsRepo; private set
     lateinit var equalizer: io.github.mag1c3r.ymuc.client.data.EqualizerSettings; private set
+    lateinit var transitions: io.github.mag1c3r.ymuc.client.player.Transitions; private set
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val known = ConcurrentHashMap<String, Track>()
@@ -51,6 +53,7 @@ class App : Application() {
         auth = Auth(this)
         quality = io.github.mag1c3r.ymuc.client.data.QualitySettings(this)
         equalizer = io.github.mag1c3r.ymuc.client.data.EqualizerSettings(this)
+        transitions = io.github.mag1c3r.ymuc.client.player.Transitions(this)
         api = Api(auth)
         lyrics = io.github.mag1c3r.ymuc.client.data.LyricsRepo(api, api.http)
         restore = Restore(this)
@@ -59,6 +62,7 @@ class App : Application() {
             (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(Track::fromStored) }
         }.getOrDefault(emptyList())
         downloads = Downloads(this, api, restore)
+        network = io.github.mag1c3r.ymuc.client.data.Network(this)
         downloads.replaceCensored()
         downloads.tracks.value.forEach(::remember)
         // Recently played audio stays on the device (up to 1 GB) and plays without network.

@@ -60,6 +60,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.composed
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
@@ -161,8 +165,11 @@ fun WaveScreen(nav: androidx.navigation.NavController) {
                 }
                 Spacer(Modifier.height(18.dp))
                 val scale by animateFloatAsState(if (playing) 1.06f else 1f, spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessLow), label = "wave-btn")
+                // The button pulses a little on each beat of the track.
+                val beat by rememberBeat(if (active) now.track?.id else null, playing)
                 val interaction = remember { MutableInteractionSource() }
-                Box(Modifier.size(78.dp).graphicsLayer { scaleX = scale; scaleY = scale }.pressScale(interaction, 0.9f)
+                Box(Modifier.size(78.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(78.dp).graphicsLayer { val b = 1f + 0.035f * beat; scaleX = scale * b; scaleY = scale * b }.pressScale(interaction, 0.9f)
                     .shadow(if (playing) 24.dp else 10.dp, CircleShape, spotColor = Accent, ambientColor = Accent).clip(CircleShape).background(Accent)
                     .clickable(interaction, null) { when { active -> app.player.toggle(); account != null -> app.player.playWave(); else -> nav.navigate("login") } },
                     contentAlignment = Alignment.Center) {
@@ -170,6 +177,7 @@ fun WaveScreen(nav: androidx.navigation.NavController) {
                     else AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.4f) + fadeOut()) }, label = "wave-icon") { p ->
                         Icon(if (p) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (p) "Пауза" else "Слушать волну", tint = Color.Black, modifier = Modifier.size(40.dp))
                     }
+                }
                 }
                 AnimatedVisibility(mix, enter = fadeIn() + scaleIn(initialScale = 0.6f), exit = fadeOut() + scaleOut(targetScale = 0.6f)) {
                     Text("без цензуры", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold,
@@ -228,15 +236,74 @@ private val DIVERSITY = listOf("default" to "Любое", "favorite" to "Люб�
 private val MOOD = listOf("all" to "Любое", "active" to "Бодрое", "fun" to "Весёлое", "calm" to "Спокойное", "sad" to "Грустное")
 private val LANGUAGE = listOf("any" to "Любой", "russian" to "Русский", "not-russian" to "Иностранный")
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * One setting as a carousel: the chosen option is a big yellow capsule in the middle, its neighbours peek in at the
+ * sides. A swipe (or a tap on a neighbour) moves to an option and chooses it once the row settles.
+ */
 @Composable
 private fun Group(title: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
     Spacer(Modifier.height(16.dp))
     Text(title, color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
-    Spacer(Modifier.height(8.dp))
-    // One line that scrolls sideways, edge to edge, so no chip drops onto a line of its own.
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        options.forEach { (id, name) -> Chip(name, id == selected) { onSelect(id) } }
+    Spacer(Modifier.height(6.dp))
+    val index = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+    val pager = androidx.compose.foundation.pager.rememberPagerState(initialPage = index) { options.size }
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val choose by androidx.compose.runtime.rememberUpdatedState(onSelect)
+    val chosen by androidx.compose.runtime.rememberUpdatedState(selected)
+    // The settings came from Yandex (or changed elsewhere): the row follows.
+    LaunchedEffect(index) { if (!pager.isScrollInProgress && pager.settledPage != index) pager.animateScrollToPage(index) }
+    LaunchedEffect(pager) {
+        androidx.compose.runtime.snapshotFlow { pager.settledPage }.collect { page ->
+            val id = options[page].first
+            if (id != chosen) { haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove); choose(id) }
+        }
+    }
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val page = 176.dp
+        androidx.compose.foundation.pager.HorizontalPager(
+            pager, Modifier.fillMaxWidth().height(88.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = (maxWidth - page) / 2),
+            pageSize = androidx.compose.foundation.pager.PageSize.Fixed(page), pageSpacing = 10.dp,
+            beyondViewportPageCount = 2,
+        ) { i ->
+            // 1 for the option in the middle, down to 0 one page away.
+            val near = { (1f - kotlin.math.abs((pager.currentPage - i) + pager.currentPageOffsetFraction)).coerceIn(0f, 1f) }
+            val interaction = remember { MutableInteractionSource() }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.fillMaxWidth().height(54.dp)
+                        .graphicsLayer {
+                            val k = near(); val z = 0.84f + 0.16f * k; scaleX = z; scaleY = z
+                            // A soft yellow glow under the chosen capsule.
+                            shape = CircleShape; clip = true
+                            shadowElevation = 20.dp.toPx() * k; spotShadowColor = Accent; ambientShadowColor = Accent
+                        }
+                        .drawBehind {
+                            val k = near()
+                            drawRect(androidx.compose.ui.graphics.lerp(Color(0xFF1C1C1C), Accent, k))
+                            if (k < 1f) drawRoundRect(Color.White.copy(alpha = 0.06f * (1f - k)), cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                        }
+                        .clip(CircleShape)
+                        .clickable(interaction, null) { scope.launch { pager.animateScrollToPage(i) } }
+                        .semantics { role = androidx.compose.ui.semantics.Role.RadioButton; this.selected = options[i].first == selected },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(options[i].second, fontSize = 18.sp, maxLines = 1,
+                        fontWeight = if (i == pager.currentPage) FontWeight.Bold else FontWeight.Medium,
+                        color = androidx.compose.ui.graphics.lerp(Color.White.copy(alpha = 0.45f), Color.Black, near()))
+                }
+            }
+        }
+    }
+    // Dots: which option of how many.
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+        options.indices.forEach { i ->
+            val on = i == pager.currentPage
+            val c by animateColorAsState(if (on) Accent else Color.White.copy(alpha = 0.18f), tween(200), label = "dot")
+            Box(Modifier.padding(horizontal = 4.dp).size(7.dp).clip(CircleShape).background(c))
+        }
     }
 }
 

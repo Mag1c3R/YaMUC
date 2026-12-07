@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import io.github.mag1c3r.ymuc.client.App
 import io.github.mag1c3r.ymuc.client.data.Album
+import io.github.mag1c3r.ymuc.client.data.Playlist
 import io.github.mag1c3r.ymuc.client.data.Track
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -76,6 +77,24 @@ object HomeData {
         liked = key to tracks
         return tracks
     }
+
+    private var fresh: List<Album>? = null
+    private var popular: List<Playlist>? = null
+    private var charted: List<Track>? = null
+    private var listening: List<Album>? = null
+
+    /** «Новые релизы»: what Yandex shows as out this week. */
+    suspend fun newReleases(): List<Album> = fresh ?: app.api.newReleases().also { fresh = it }
+
+    /** «Популярные плейлисты» by Yandex's editors. */
+    suspend fun playlists(): List<Playlist> = popular ?: app.api.popularPlaylists().also { popular = it }
+
+    /** «Чарт». */
+    suspend fun chart(): List<Track> = charted ?: app.restore.fixAll(app.api.chart()).also { charted = it }
+
+    /** «Все слушают»: the albums the chart's tracks come from, the hottest first. */
+    suspend fun listening(): List<Album> =
+        listening ?: app.api.albums(chart().mapNotNull { it.albumId }.distinct().take(30)).also { listening = it }
 
     /** What came out in the last half year from the artists the listener likes most, newest first. */
     suspend fun releases(uid: String): List<Album> {
@@ -107,9 +126,12 @@ fun HomeScreen(nav: NavController) {
     val account by app.auth.account.collectAsState()
     val likes by app.likes.collectAsState()
     val uid = account?.uid
-    val (liked, retryLiked) = rememberLoad("likes", uid, likes.size) { uid?.let { HomeData.likes(it) } ?: emptyList() }
-    val (releases, retryReleases) = rememberLoad("releases", uid, likes.size) { uid?.let { HomeData.releases(it) } ?: emptyList() }
-    val (chart, retryChart) = rememberLoad("chart") { app.restore.fixAll(app.api.chart()) }
+    val (liked, retryLiked) = rememberLoad("likes", uid, likes.size, cache = "home") { uid?.let { HomeData.likes(it) } ?: emptyList() }
+    val (releases, retryReleases) = rememberLoad("releases", uid, likes.size, cache = "home") { uid?.let { HomeData.releases(it) } ?: emptyList() }
+    val (fresh, retryFresh) = rememberLoad("new-releases", cache = "home") { HomeData.newReleases() }
+    val (chart, retryChart) = rememberLoad("chart", cache = "home") { HomeData.chart() }
+    val (playlists, retryPlaylists) = rememberLoad("popular-playlists", cache = "home") { HomeData.playlists() }
+    val (listening, retryListening) = rememberLoad("listening", cache = "home") { HomeData.listening() }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
         item {
             Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -139,6 +161,12 @@ fun HomeScreen(nav: NavController) {
         }
         item { ShelfTitle("Чарт") { nav.navigate("chart") } }
         item { Shelf(chart, retryChart) { list -> TrackShelf(list.take(20), nav, numbered = true) { app.player.play(list, it) } } }
+        item { ShelfTitle("Новые релизы") { nav.navigate("new-releases") } }
+        item { Shelf(fresh, retryFresh) { list -> AlbumShelf(list.take(12), nav) } }
+        item { ShelfTitle("Популярные плейлисты") { nav.navigate("popular-playlists") } }
+        item { Shelf(playlists, retryPlaylists) { list -> PlaylistShelf(list.take(12), nav) } }
+        item { ShelfTitle("Все слушают") { nav.navigate("listening") } }
+        item { Shelf(listening, retryListening) { list -> AlbumShelf(list.take(12), nav, withDate = false) } }
     }
 }
 
@@ -233,11 +261,23 @@ private fun ShelfRow(track: Track, nav: NavController, number: Int?, onPlay: () 
 
 /** Big album covers in a row. */
 @Composable
-private fun AlbumShelf(albums: List<Album>, nav: NavController) {
+private fun AlbumShelf(albums: List<Album>, nav: NavController, withDate: Boolean = true) {
     val state = rememberLazyListState()
     LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state), contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        items(albums, key = { it.id }) { a -> Tile(a.title, releaseLine(a), a.coverUri, size = 160.dp) { nav.navigate("album/${a.id}") } }
+        items(albums, key = { it.id }) { a ->
+            Tile(a.title, if (withDate) releaseLine(a) else a.artistLine, a.coverUri, size = 160.dp) { nav.navigate("album/${a.id}") }
+        }
+    }
+}
+
+/** Big playlist covers in a row. */
+@Composable
+private fun PlaylistShelf(playlists: List<Playlist>, nav: NavController) {
+    val state = rememberLazyListState()
+    LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state), contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        items(playlists, key = { it.uid + ":" + it.kind }) { p -> Tile(p.title, null, p.coverUri, size = 160.dp) { nav.navigate("playlist/${p.uid}/${p.kind}") } }
     }
 }
 
@@ -245,7 +285,7 @@ private fun AlbumShelf(albums: List<Album>, nav: NavController) {
 @Composable
 fun ChartScreen(nav: NavController) {
     val app = App.instance
-    val (load, retry) = rememberLoad("chart") { app.restore.fixAll(app.api.chart()) }
+    val (load, retry) = rememberLoad("chart", cache = "home") { HomeData.chart() }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("Чарт", nav)
         LoadBox(load, retry) { tracks ->
@@ -262,25 +302,62 @@ fun ChartScreen(nav: NavController) {
 fun ReleasesScreen(nav: NavController) {
     val app = App.instance
     val account by app.auth.account.collectAsState()
-    val (load, retry) = rememberLoad("releases", account?.uid) {
+    val (load, retry) = rememberLoad("releases", account?.uid, cache = "home") {
         HomeData.releases(account?.uid ?: throw IllegalStateException("Войдите через Яндекс ID"))
     }
+    AlbumGrid("Новинки ваших артистов", "За полгода у ваших артистов ничего не вышло", load, retry, nav)
+}
+
+@Composable
+fun NewReleasesScreen(nav: NavController) {
+    val (load, retry) = rememberLoad("new-releases", cache = "home") { HomeData.newReleases() }
+    AlbumGrid("Новые релизы", "Новых релизов нет", load, retry, nav)
+}
+
+@Composable
+fun ListeningScreen(nav: NavController) {
+    val (load, retry) = rememberLoad("listening", cache = "home") { HomeData.listening() }
+    AlbumGrid("Все слушают", "Список пуст", load, retry, nav, withDate = false)
+}
+
+@Composable
+fun PopularPlaylistsScreen(nav: NavController) {
+    val (load, retry) = rememberLoad("popular-playlists", cache = "home") { HomeData.playlists() }
     Column(Modifier.fillMaxSize()) {
-        ScreenHeader("Новинки ваших артистов", nav)
+        ScreenHeader("Популярные плейлисты", nav)
+        LoadBox(load, retry) { list ->
+            Grid(list, key = { it.uid + ":" + it.kind }, title = { it.title }, subtitle = { "" }, cover = { it.coverUri },
+                fallback = Icons.Filled.Album) { nav.navigate("playlist/${it.uid}/${it.kind}") }
+        }
+    }
+}
+
+@Composable
+private fun AlbumGrid(title: String, empty: String, load: Load<List<Album>>, retry: () -> Unit, nav: NavController, withDate: Boolean = true) {
+    Column(Modifier.fillMaxSize()) {
+        ScreenHeader(title, nav)
         LoadBox(load, retry) { albums ->
-            if (albums.isEmpty()) Message(Icons.Filled.Album, "За полгода у ваших артистов ничего не вышло")
-            else LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp + LocalBarInset.current),
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                items(albums, key = { it.id }) { a ->
-                    val interaction = remember { MutableInteractionSource() }
-                    Column(Modifier.pressScale(interaction, 0.95f).clickable(interaction, null) { nav.navigate("album/${a.id}") }) {
-                        BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f)) { Cover(a.coverUri, maxWidth, radius = 10.dp, fallback = Icons.Filled.Album) }
-                        Spacer(Modifier.height(6.dp))
-                        Text(a.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text(releaseLine(a), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp, color = Muted)
-                    }
-                }
+            if (albums.isEmpty()) Message(Icons.Filled.Album, empty)
+            else Grid(albums, key = { it.id }, title = { it.title }, subtitle = { if (withDate) releaseLine(it) else it.artistLine },
+                cover = { it.coverUri }, fallback = Icons.Filled.Album) { nav.navigate("album/${it.id}") }
+        }
+    }
+}
+
+/** Two covers to a row, with a title and a line under each. */
+@Composable
+private fun <T> Grid(list: List<T>, key: (T) -> Any, title: (T) -> String, subtitle: (T) -> String, cover: (T) -> String?,
+                     fallback: androidx.compose.ui.graphics.vector.ImageVector, onOpen: (T) -> Unit) {
+    LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp + LocalBarInset.current),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        items(list, key = key) { x ->
+            val interaction = remember { MutableInteractionSource() }
+            Column(Modifier.pressScale(interaction, 0.95f).clickable(interaction, null) { onOpen(x) }) {
+                BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f)) { Cover(cover(x), maxWidth, radius = 10.dp, fallback = fallback) }
+                Spacer(Modifier.height(6.dp))
+                Text(title(x), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                if (subtitle(x).isNotEmpty()) Text(subtitle(x), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp, color = Muted)
             }
         }
     }

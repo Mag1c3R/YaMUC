@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,14 +93,30 @@ sealed interface Load<out T> {
     data class Ready<T>(val value: T) : Load<T>
 }
 
-/** Runs [block] for the given keys; the returned function loads again (after an error). */
+/** What screens loaded, by [rememberLoad]'s cache name and keys, for this run of the app. */
+private val loadCache = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+/**
+ * Runs [block] for the given keys; the returned function loads again (after an error). With [cache], what was
+ * loaded before shows at once (no spinner when coming back to a tab) and is refreshed quietly behind it.
+ */
 @Composable
-fun <T> rememberLoad(vararg keys: Any?, block: suspend () -> T): Pair<Load<T>, () -> Unit> {
+fun <T> rememberLoad(vararg keys: Any?, cache: String? = null, block: suspend () -> T): Pair<Load<T>, () -> Unit> {
     var attempt by remember { mutableIntStateOf(0) }
-    var state by remember(*keys) { mutableStateOf<Load<T>>(Load.Loading) }
+    val cacheKey = cache?.let { c -> keys.joinToString("|", prefix = "$c|") }
+    @Suppress("UNCHECKED_CAST")
+    var state by remember(*keys) { mutableStateOf<Load<T>>(cacheKey?.let { loadCache[it] }?.let { Load.Ready(it as T) } ?: Load.Loading) }
     LaunchedEffect(*keys, attempt) {
-        state = Load.Loading
-        state = try { Load.Ready(block()) } catch (e: Exception) { Load.Failed(e.message ?: "Не удалось загрузить") }
+        val shown = state as? Load.Ready
+        if (shown == null) state = Load.Loading
+        state = try {
+            val value = block()
+            if (cacheKey != null && value != null) loadCache[cacheKey] = value
+            Load.Ready(value)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            shown ?: Load.Failed(e.message ?: "Не удалось загрузить")
+        }
     }
     return state to { attempt++ }
 }
@@ -226,6 +243,7 @@ fun TrackMenu(track: Track, nav: NavController, onRemove: (() -> Unit)? = null) 
     val account by app.auth.account.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
     val downloaded = downloads.any { it.id == track.id }
+    val context = androidx.compose.ui.platform.LocalContext.current
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, "Ещё", tint = Muted) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -247,6 +265,8 @@ fun TrackMenu(track: Track, nav: NavController, onRemove: (() -> Unit)? = null) 
                     leadingIcon = { Icon(if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, null) },
                     onClick = { open = false; app.setLiked(track, !liked) })
             }
+            DropdownMenuItem(text = { Text("Поделиться") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
+                onClick = { open = false; shareTrack(context, track) })
             track.albumId?.let { id ->
                 DropdownMenuItem(text = { Text("Перейти к альбому") }, leadingIcon = { Icon(Icons.Filled.Album, null) },
                     onClick = { open = false; nav.navigate("album/$id") })
@@ -257,6 +277,15 @@ fun TrackMenu(track: Track, nav: NavController, onRemove: (() -> Unit)? = null) 
             }
         }
     }
+}
+
+/** The system share sheet with the track's Yandex Music link. */
+fun shareTrack(context: android.content.Context, track: Track) {
+    val url = track.albumId?.let { "https://music.yandex.ru/album/$it/track/${track.id}" } ?: "https://music.yandex.ru/track/${track.id}"
+    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+        .putExtra(android.content.Intent.EXTRA_SUBJECT, "${track.artistLine} — ${track.fullTitle}")
+        .putExtra(android.content.Intent.EXTRA_TEXT, "${track.artistLine} — ${track.fullTitle}\n$url")
+    context.startActivity(android.content.Intent.createChooser(send, "Поделиться").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
 @Composable

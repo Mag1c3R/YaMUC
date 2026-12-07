@@ -169,7 +169,7 @@ fun PlayButtons(tracks: List<Track>) {
             Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("Слушать")
         }
         OutlinedButton(onClick = { val s = tracks.filter { it.playable }.shuffled(); app.player.play(s, 0) }, enabled = tracks.any { it.playable }) {
-            Icon(Icons.Filled.Shuffle, null, tint = Accent)
+            Icon(PlayerIcons.Shuffle, null, tint = Accent)
         }
         val saved by app.downloads.tracks.collectAsState()
         if (tracks.any { t -> t.playable && saved.none { it.id == t.id } }) OutlinedButton(onClick = { app.downloads.downloadAll(tracks) }, enabled = tracks.any { it.playable }) {
@@ -200,7 +200,7 @@ private fun BigHeader(cover: String?, title: String, subtitle: String, round: Bo
 
 @Composable
 fun AlbumScreen(nav: NavController, id: String) {
-    val (load, retry) = rememberLoad(id) { app.restore.fillAlbum(app.api.album(id), app.api) }
+    val (load, retry) = rememberLoad(id, cache = "album") { app.restore.fillAlbum(app.api.album(id), app.api) }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("", nav)
         LoadBox(load, retry) { album ->
@@ -220,7 +220,7 @@ fun AlbumScreen(nav: NavController, id: String) {
 
 @Composable
 fun ArtistScreen(nav: NavController, id: String) {
-    val (load, retry) = rememberLoad(id) {
+    val (load, retry) = rememberLoad(id, cache = "artist") {
         val page = app.api.artist(id)
         page.copy(popular = app.restore.fillArtist(id, page.popular, app.api))
     }
@@ -248,13 +248,13 @@ fun ArtistScreen(nav: NavController, id: String) {
 
 @Composable
 fun ArtistTracksScreen(nav: NavController, id: String) {
-    val (load, retry) = rememberLoad(id) { app.restore.fillArtist(id, app.api.artistTracks(id, 0, 100), app.api) }
+    val (load, retry) = rememberLoad(id, cache = "artist-tracks") { app.restore.fillArtist(id, app.api.artistTracks(id, 0, 100), app.api) }
     TrackListScreen(nav, "Все треки", load, retry)
 }
 
 @Composable
 fun PlaylistScreen(nav: NavController, uid: String, kind: String) {
-    val (load, retry) = rememberLoad(uid, kind) { val (p, t) = app.api.playlist(uid, kind); p to app.restore.fixAll(t) }
+    val (load, retry) = rememberLoad(uid, kind, cache = "playlist") { val (p, t) = app.api.playlist(uid, kind); p to app.restore.fixAll(t) }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("", nav)
         LoadBox(load, retry) { (p, tracks) ->
@@ -288,7 +288,7 @@ fun CollectionScreen(nav: NavController) {
     val account by app.auth.account.collectAsState()
     val likes by app.likes.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
-    val (playlists, retry) = rememberLoad(account?.uid) { account?.uid?.let { app.api.playlists(it) } ?: emptyList() }
+    val (playlists, retry) = rememberLoad(account?.uid, cache = "my-playlists") { account?.uid?.let { app.api.playlists(it) } ?: emptyList() }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
         item { ScreenHeader("Коллекция", null) { IconButton(onClick = { nav.navigate("settings") }) { Icon(Icons.Filled.Settings, "Настройки") } } }
         if (account == null) item { LoginCard(nav); Spacer(Modifier.height(8.dp)) }
@@ -332,7 +332,7 @@ private fun EntryRow(icon: ImageVector, title: String, subtitle: String, onClick
 fun LikesScreen(nav: NavController) {
     val account by app.auth.account.collectAsState()
     val likes by app.likes.collectAsState()
-    val (load, retry) = rememberLoad(account?.uid, likes.size) {
+    val (load, retry) = rememberLoad(account?.uid, likes.size, cache = "likes") {
         HomeData.likes(account?.uid ?: throw IllegalStateException("Войдите через Яндекс ID"))
     }
     TrackListScreen(nav, "Мне нравится", load, retry)
@@ -341,8 +341,17 @@ fun LikesScreen(nav: NavController) {
 @Composable
 fun DownloadsScreen(nav: NavController) {
     val tracks by app.downloads.tracks.collectAsState()
+    val online by app.network.online.collectAsState()
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("Скачанные", nav)
+        androidx.compose.animation.AnimatedVisibility(!online) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF2A2410))
+                .padding(horizontal = 12.dp, vertical = 8.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.CloudOff, null, tint = Accent, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Нет интернета — играют скачанные треки", color = Color.White, fontSize = 14.sp)
+            }
+        }
         if (tracks.isEmpty()) { Message(Icons.Filled.DownloadForOffline, "Скачайте треки через ⋮ или кнопку «Скачать» в альбоме — они будут играть без интернета"); return }
         Text("${tracksWord(tracks.size)} · ${formatSize(app.downloads.totalSize())} · хранятся только в приложении", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
         LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {

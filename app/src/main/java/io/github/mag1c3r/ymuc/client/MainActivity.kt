@@ -99,6 +99,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -175,6 +176,18 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(error) { error?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show(); app.player.clearError() } }
     val route = entry?.destination?.route
+    // Without internet the app opens the downloaded tracks, which play offline: at start, and when it comes back
+    // to the front still offline while on a tab that needs the network. Coming back online moves nothing.
+    fun openDownloadsIfOffline() {
+        if (app.network.check()) return
+        // Before the navigation graph is set there is nowhere to go yet; the start check waits for it.
+        val at = nav.currentBackStackEntry?.destination?.route ?: return
+        if (at !in listOf("home", "wave", "search")) return
+        nav.navigate("collection") { popUpTo(nav.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true }
+        nav.navigate("downloads") { launchSingleTop = true }
+    }
+    LaunchedEffect(Unit) { nav.currentBackStackEntryFlow.first(); openDownloadsIfOffline() }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) { openDownloadsIfOffline(); onPauseOrDispose { } }
     // As in Apple Music: scrolling down with a track on folds the bar into the current tab's circle, the player
     // between it and search; scrolling up (or reaching the top) unfolds it.
     var folded by remember { mutableStateOf(false) }
@@ -266,6 +279,9 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
                 composable("collection") { CollectionScreen(nav) }
                 composable("chart") { io.github.mag1c3r.ymuc.client.ui.ChartScreen(nav) }
                 composable("releases") { io.github.mag1c3r.ymuc.client.ui.ReleasesScreen(nav) }
+                composable("new-releases") { io.github.mag1c3r.ymuc.client.ui.NewReleasesScreen(nav) }
+                composable("popular-playlists") { io.github.mag1c3r.ymuc.client.ui.PopularPlaylistsScreen(nav) }
+                composable("listening") { io.github.mag1c3r.ymuc.client.ui.ListeningScreen(nav) }
                 composable("likes") { LikesScreen(nav) }
                 composable("downloads") { DownloadsScreen(nav) }
                 composable("base") { BaseScreen(nav) }
