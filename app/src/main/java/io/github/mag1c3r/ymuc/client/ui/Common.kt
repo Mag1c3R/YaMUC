@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
@@ -160,7 +161,8 @@ fun SectionTitle(text: String, action: String? = null, onAction: () -> Unit = {}
 
 /** One track: tap plays the list from it, ⋮ opens download / like / album / artist. */
 @Composable
-fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: Boolean = true, index: Int = (number ?: 1) - 1, onPlay: () -> Unit) {
+fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: Boolean = true, index: Int = (number ?: 1) - 1,
+             onRemove: (() -> Unit)? = null, onPlay: () -> Unit) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
@@ -212,12 +214,12 @@ fun TrackRow(track: Track, nav: NavController, number: Int? = null, showCover: B
             is DownloadState.Failed -> Icon(Icons.Filled.ErrorOutline, dl.message, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp).clickable { app.downloads.clearFailed(track.id); app.downloads.download(track) })
             null -> Text(formatDuration(track.durationMs), color = Muted, fontSize = 13.sp)
         }
-        TrackMenu(track, nav)
+        TrackMenu(track, nav, onRemove)
     }
 }
 
 @Composable
-fun TrackMenu(track: Track, nav: NavController) {
+fun TrackMenu(track: Track, nav: NavController, onRemove: (() -> Unit)? = null) {
     val app = App.instance
     var open by rememberSaveable { mutableStateOf(false) }
     val likes by app.likes.collectAsState()
@@ -227,6 +229,8 @@ fun TrackMenu(track: Track, nav: NavController) {
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, "Ещё", tint = Muted) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (onRemove != null) DropdownMenuItem(text = { Text("Убрать из истории") }, leadingIcon = { Icon(Icons.Filled.Close, null) },
+                onClick = { open = false; onRemove() })
             if (track.playable) {
                 DropdownMenuItem(text = { Text("Играть следующим") }, leadingIcon = { Icon(Icons.Filled.QueueMusic, null) },
                     onClick = { open = false; app.player.playNext(track) })

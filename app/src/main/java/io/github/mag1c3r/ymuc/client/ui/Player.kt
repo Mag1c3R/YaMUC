@@ -67,7 +67,9 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -117,6 +119,7 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import io.github.mag1c3r.ymuc.client.App
+import io.github.mag1c3r.ymuc.client.data.DownloadState
 import io.github.mag1c3r.ymuc.client.data.Track
 import io.github.mag1c3r.ymuc.client.data.coverUrl
 import io.github.mag1c3r.ymuc.client.data.formatDuration
@@ -401,12 +404,6 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                     AnimatedVisibility(wave, enter = fadeIn() + scaleIn(initialScale = 0.5f), exit = fadeOut() + scaleOut(targetScale = 0.5f)) {
                         PressButton(onClick = { app.player.dislike(track) }) { Icon(Icons.Filled.ThumbDown, "Не нравится", modifier = Modifier.size(22.dp)) }
                     }
-                    val downloaded = downloads.any { it.id == track.id }
-                    PressButton(onClick = { if (downloaded) app.downloads.remove(track.id) else app.downloads.download(track) }) {
-                        AnimatedContent(downloaded, transitionSpec = { (scaleIn(initialScale = 0.5f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.5f) + fadeOut()) }, label = "dl") { d ->
-                            Icon(if (d) Icons.Filled.DownloadDone else Icons.Filled.Download, "Скачать", tint = if (d) Accent else Color.White)
-                        }
-                    }
                     LikeButton(track)
                 }
                 Spacer(Modifier.height(12.dp))
@@ -454,9 +451,10 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
                     ) { app.player.cycleRepeat() }
                 }
                 Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    ActionPill(Icons.Filled.Lyrics, "Текст", lyricsOpen) { lyricsOpen = !lyricsOpen }
-                    ActionPill(Icons.Filled.QueueMusic, "Очередь", false) { queueOpen = true }
+                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ActionPill(Icons.Filled.Lyrics, "Текст", lyricsOpen, Modifier.weight(1f)) { lyricsOpen = !lyricsOpen }
+                    ActionPill(Icons.Filled.QueueMusic, "Очередь", false, Modifier.weight(1f)) { queueOpen = true }
+                    DownloadPill(track, downloads.any { it.id == track.id }, Modifier.weight(1f))
                 }
             }
         }
@@ -464,21 +462,63 @@ fun FullPlayer(nav: NavController, onClose: () -> Unit) {
     if (queueOpen) QueueSheet { queueOpen = false }
 }
 
-/** A labelled button under the player controls; lights up yellow while its mode is on. */
+/** A big labelled button under the player controls (icon over label); lights up yellow while its mode is on. */
 @Composable
-private fun ActionPill(icon: ImageVector, label: String, active: Boolean, onClick: () -> Unit) {
+private fun ActionPill(icon: ImageVector, label: String, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    PillBox(label, active, modifier, onClick) { fg -> Icon(icon, null, tint = fg, modifier = Modifier.size(24.dp)) }
+}
+
+@Composable
+private fun PillBox(label: String, active: Boolean, modifier: Modifier, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
     val bg by animateColorAsState(if (active) Accent else Color.White.copy(alpha = 0.08f), tween(220), label = "pill-bg")
     val fg by animateColorAsState(if (active) Color.Black else Color.White, tween(220), label = "pill-fg")
     val interaction = remember { MutableInteractionSource() }
-    Row(
-        Modifier.pressScale(interaction, 0.9f).clip(CircleShape).background(bg).clickable(interaction, ripple(), onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        modifier.pressScale(interaction, 0.94f).clip(RoundedCornerShape(18.dp)).background(bg).clickable(interaction, ripple(), onClick = onClick)
+            .padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, null, tint = fg, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { icon(fg) }
+        Spacer(Modifier.height(4.dp))
+        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
+}
+
+/** «Скачать»: shows the download's progress, «Скачано» once it is kept; a tap on that offers to remove it. */
+@Composable
+private fun DownloadPill(track: Track, downloaded: Boolean, modifier: Modifier = Modifier) {
+    val app = App.instance
+    val state by app.downloads.state.collectAsState()
+    val s = state[track.id]
+    var confirm by remember { mutableStateOf(false) }
+    val label = when {
+        downloaded -> "Скачано"
+        s is DownloadState.Running -> "${(s.progress * 100).toInt()}%"
+        s is DownloadState.Failed -> "Повторить"
+        else -> "Скачать"
+    }
+    PillBox(label, downloaded, modifier, onClick = {
+        when {
+            downloaded -> confirm = true
+            s is DownloadState.Running -> Unit
+            else -> app.downloads.download(track)
+        }
+    }) { fg ->
+        if (s is DownloadState.Running && !downloaded) {
+            val p by animateFloatAsState(s.progress, tween(200), label = "dl-progress")
+            CircularProgressIndicator(progress = { p }, color = fg, trackColor = fg.copy(alpha = 0.2f), strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+        } else {
+            Icon(if (downloaded) Icons.Filled.DownloadDone else Icons.Filled.Download, null, tint = fg, modifier = Modifier.size(24.dp))
+        }
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Удалить из скачанных?") },
+        text = { Text("Трек «${track.title}» перестанет играть без интернета.") },
+        confirmButton = { TextButton(onClick = { confirm = false; app.downloads.remove(track.id) }) { Text("Удалить", color = Accent) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена", color = Color.White) } },
+        containerColor = Color(0xFF1E1E1E), titleContentColor = Color.White, textContentColor = Color.White.copy(alpha = 0.7f),
+    )
 }
 
 @Composable

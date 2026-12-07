@@ -110,9 +110,15 @@ class Api(private val auth: Auth) {
             .mapNotNull { (it.optJSONObject("track") ?: it).let(::parseTrack) }
 
     // ---- Library (signed in) ----------------------------------------------------------------
+    /** Liked tracks, the latest like first (by the like's own time, not the order Yandex happens to send). */
     suspend fun likedIds(uid: String): List<String> =
         get("users/$uid/likes/tracks").getJSONObject("result").optJSONObject("library")?.optJSONArray("tracks").objects()
-            .mapNotNull { it.opt("id")?.toString()?.takeIf { s -> ID.matches(s) } }
+            .mapNotNull { o -> o.opt("id")?.toString()?.takeIf { s -> ID.matches(s) }?.let { it to likeTime(o.optString("timestamp")) } }
+            .withIndex().sortedWith(compareByDescending<IndexedValue<Pair<String, Long>>> { it.value.second }.thenBy { it.index })
+            .map { it.value.first }
+
+    private fun likeTime(s: String): Long =
+        runCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }.getOrDefault(Long.MIN_VALUE)
 
     suspend fun setLiked(uid: String, trackId: String, liked: Boolean) {
         post("users/$uid/likes/tracks/" + (if (liked) "add-multiple" else "remove"), mapOf("track-ids" to trackId))

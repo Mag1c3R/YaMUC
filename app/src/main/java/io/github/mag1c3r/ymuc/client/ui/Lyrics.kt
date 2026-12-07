@@ -133,12 +133,13 @@ private fun PlainLyrics(lyrics: Lyrics) {
 
 @Composable
 private fun Source(lyrics: Lyrics) {
+    // Where the text came from is of no use to the listener; only the «без цензуры» mark stays.
+    if (!lyrics.uncensored) return
     Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         if (lyrics.uncensored) {
             Text("без цензуры", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.clip(CircleShape).background(Accent).padding(horizontal = 8.dp, vertical = 2.dp))
             Spacer(Modifier.size(8.dp))
         }
-        Text("Текст: ${lyrics.source}" + if (!lyrics.synced) " · без синхронизации" else "", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
     }
 }

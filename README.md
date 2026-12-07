@@ -58,7 +58,6 @@ node tools/build-service.cjs
 ## Лицензии
 
 - Восстановление треков основано на [FckCensor](https://github.com/Hazzz895/FckCensor) — Copyright (c) Hazzz895, лицензия MIT.
-- Код мода основан на Yandex-Music-UnCensored (Iakovyt).
 - AndroidX, Jetpack Compose, Media3, OkHttp, Coil — Apache License 2.0.
 - Тексты песен для треков из базы — [LRCLIB](https://lrclib.net).
 

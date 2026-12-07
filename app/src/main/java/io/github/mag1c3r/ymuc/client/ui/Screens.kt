@@ -143,9 +143,22 @@ fun SearchScreen(nav: NavController) {
             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Accent, cursorColor = Accent),
             modifier = Modifier.fillMaxWidth().padding(16.dp),
         )
-        if (debounced.isEmpty()) { Message(Icons.Filled.Search, "Найдите что угодно — в том числе треки, которые Яндекс убрал из поиска"); return }
+        if (debounced.isEmpty()) { SearchHistory(nav); return }
         val (result, retry) = rememberLoad(debounced) { search(debounced) }
         LoadBox(result, retry) { r -> SearchResults(r, nav) }
+    }
+}
+
+/** With no query: the tracks played from search results, or a hint while there are none. */
+@Composable
+private fun SearchHistory(nav: NavController) {
+    val history by app.searchHistory.collectAsState()
+    if (history.isEmpty()) { Message(Icons.Filled.Search, "Найдите что угодно — в том числе треки, которые Яндекс убрал из поиска"); return }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = ListPadding) {
+        item { SectionTitle("История поиска", "Очистить") { app.clearSearchHistory() } }
+        itemsIndexed(history, key = { _, t -> "h" + t.id }) { i, t ->
+            TrackRow(t, nav, index = i, onRemove = { app.removeFromSearchHistory(t.id) }) { app.player.play(history, i) }
+        }
     }
 }
 
@@ -171,7 +184,9 @@ private fun SearchResults(r: SearchResult, nav: NavController) {
         }
         if (r.tracks.isNotEmpty()) {
             item { SectionTitle("Треки") }
-            itemsIndexed(r.tracks, key = { _, t -> "t" + t.id }) { i, t -> TrackRow(t, nav, index = i) { app.player.play(r.tracks, i) } }
+            itemsIndexed(r.tracks, key = { _, t -> "t" + t.id }) { i, t ->
+                TrackRow(t, nav, index = i) { app.player.play(r.tracks, i); if (t.playable) app.addToSearchHistory(t) }
+            }
         }
         if (r.albums.isNotEmpty()) {
             item { SectionTitle("Альбомы") }

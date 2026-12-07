@@ -88,6 +88,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.vectorResource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import kotlinx.coroutines.launch
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -213,35 +223,171 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
     }
 }
 
+/**
+ * The tabs as on iPhone (iOS 26). A touch lifts the yellow pill into a large clear lens while the bar swells a little;
+ * the lens follows the finger, stretches with speed, squashes against the ends of the capsule (it never sticks out)
+ * and magnifies and tints what lies under it. On release it flies to the nearest tab in one move and sinks back into
+ * the pill. A tap runs the same flight from the old tab to the new one.
+ */
 @Composable
 private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit) {
-    // The yellow pill slides to the chosen tab; off the tab screens (an album, say) it fades out where it was.
     var last by remember { mutableIntStateOf(maxOf(selected, 0)) }
     if (selected >= 0) last = selected
+    val current by androidx.compose.runtime.rememberUpdatedState(last)
+    val select by androidx.compose.runtime.rememberUpdatedState(onSelect)
     val pillAlpha by animateFloatAsState(if (selected >= 0) 1f else 0f, tween(200), label = "pill-alpha")
-    BoxWithConstraints(Modifier.fillMaxWidth().height(58.dp).glass(backdrop, 29.dp).padding(5.dp)) {
-        val w = maxWidth / tabs.size
-        val x by animateDpAsState(w * last, spring(dampingRatio = 0.72f, stiffness = 420f), label = "pill-x")
-        Box(Modifier.offset(x = x).width(w).fillMaxHeight().graphicsLayer { alpha = pillAlpha }.clip(CircleShape).background(Accent))
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val lensX = remember { Animatable(0f) }
+    val lift = remember { Animatable(0f) }
+    val stretch = remember { Animatable(1f) }
+    var pressed by remember { mutableStateOf(false) }
+    // While a touch or its settling runs, nothing else moves the lens.
+    var busy by remember { mutableStateOf(false) }
+    var gen by remember { mutableIntStateOf(0) }
+    var placed by remember { mutableStateOf(false) }
+    val swell by animateFloatAsState(if (pressed) 1.04f else 1f, spring(dampingRatio = 0.72f, stiffness = 440f), label = "bar-swell")
+
+    BoxWithConstraints(Modifier.fillMaxWidth().height(58.dp).graphicsLayer { scaleX = swell; scaleY = swell }.glass(backdrop, 29.dp).padding(5.dp)) {
+        val d = androidx.compose.ui.platform.LocalDensity.current
+        val bw = with(d) { maxWidth.toPx() }; val bh = with(d) { maxHeight.toPx() }
+        val w = bw / tabs.size
+        fun slot(i: Int) = w * (i + 0.5f)
+        val px = { v: Float -> v * d.density }
+
+        LaunchedEffect(last, busy, bw) {
+            if (busy || bw <= 0f) return@LaunchedEffect
+            if (!placed) { lensX.snapTo(slot(last)); placed = true }
+            else lensX.animateTo(slot(last), spring(dampingRatio = 0.8f, stiffness = 305f))
+        }
+
+        /** The lens (or pill) now: centre, width and height, kept inside the capsule. */
+        fun frame(): androidx.compose.ui.geometry.Rect {
+            val l = lift.value
+            val f = squash(lensX.value, (w + px(6f) * l) * stretch.value, bh + px(14f) * l, -px(3f), bw + px(3f))
+            return androidx.compose.ui.geometry.Rect(f.first - f.second / 2, bh / 2 - f.third / 2, f.first + f.second / 2, bh / 2 + f.third / 2)
+        }
+        fun lensPath(r: androidx.compose.ui.geometry.Rect) = androidx.compose.ui.graphics.Path().apply {
+            addRoundRect(androidx.compose.ui.geometry.RoundRect(r, androidx.compose.ui.geometry.CornerRadius(r.height / 2)))
+        }
+
+        Box(Modifier.fillMaxSize()
+            .pointerInput(bw, bh) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val g = ++gen
+                    busy = true; pressed = true
+                    val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    scope.launch {
+                        if (lift.value == 0f) lensX.snapTo(slot(current))
+                        lift.animateTo(1f, spring(dampingRatio = 0.78f, stiffness = 685f))
+                    }
+                    var dragging = false
+                    var x = down.position.x
+                    while (true) {
+                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        x = c.position.x
+                        if (!c.pressed) break
+                        tracker.addPosition(c.uptimeMillis, c.position)
+                        if (!dragging && kotlin.math.abs(c.position.x - down.position.x) > px(6f)) dragging = true
+                        if (!dragging) continue
+                        c.consume()
+                        val to = x.coerceIn(-w * 0.6f, bw + w * 0.6f)
+                        val speed = kotlin.math.abs(tracker.calculateVelocity().x) / d.density
+                        scope.launch { lensX.animateTo(to, spring(dampingRatio = 0.8f, stiffness = 990f)) }
+                        scope.launch { stretch.animateTo(1f + minOf(0.22f, speed / 2600f), spring(dampingRatio = 0.8f, stiffness = 990f)) }
+                    }
+                    pressed = false
+                    val i = (x / w).toInt().coerceIn(0, tabs.size - 1)
+                    val tap = !dragging && i != current
+                    select(i)
+                    // One continuous move: the flight, the stretch of a tap and the sinking each follow the last.
+                    scope.launch {
+                        if (tap) {
+                            stretch.animateTo(1.16f, tween(160, easing = androidx.compose.animation.core.FastOutSlowInEasing))
+                            if (gen == g) stretch.animateTo(1f, spring(dampingRatio = 0.68f, stiffness = 340f))
+                        } else stretch.animateTo(1f, spring(dampingRatio = 0.75f, stiffness = 440f))
+                    }
+                    scope.launch {
+                        lensX.animateTo(slot(i), spring(dampingRatio = 0.8f, stiffness = 305f))
+                        if (gen != g) return@launch
+                        lift.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 440f))
+                        if (gen == g) busy = false
+                    }
+                }
+            }
+            // The yellow pill, which the lens grows out of.
+            .drawBehind {
+                val a = (1f - lift.value) * pillAlpha
+                if (a > 0f) { val r = frame(); drawRoundRect(Accent, r.topLeft, r.size, androidx.compose.ui.geometry.CornerRadius(r.height / 2), alpha = a) }
+            },
+        ) {
+            // Grey icons, with the lens cut out of them.
+            TabIcons(
+                { i -> if (i == selected) androidx.compose.ui.graphics.lerp(Color.Black, Color(0xFFBDBDBD), lift.value) else Color(0xFFBDBDBD) },
+                Modifier.graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }.drawWithContent {
+                    drawContent()
+                    if (lift.value > 0f) { val r = frame(); drawPath(lensPath(r), Color.Black, alpha = lift.value, blendMode = androidx.compose.ui.graphics.BlendMode.DstOut) }
+                },
+            )
+            // The lens: clear glass with a bright rim and a soft highlight.
+            Box(Modifier.fillMaxSize().drawBehind {
+                val l = lift.value
+                if (l <= 0f) return@drawBehind
+                val r = frame(); val path = lensPath(r)
+                drawRoundRect(Color.Black, r.topLeft + androidx.compose.ui.geometry.Offset(0f, px(3f)), r.size,
+                    androidx.compose.ui.geometry.CornerRadius(r.height / 2), alpha = 0.18f * l)
+                drawPath(path, androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color(0x0DFFFFFF)), r.top, r.bottom), alpha = l)
+                drawPath(path, androidx.compose.ui.graphics.Brush.radialGradient(listOf(Color(0x40FFFFFF), Color.Transparent),
+                    androidx.compose.ui.geometry.Offset(r.left + r.width * 0.12f, r.top + r.height * 0.05f), maxOf(r.width * 0.55f, px(60f))), alpha = l)
+                drawPath(path, androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xBFFFFFFF), Color(0x1AFFFFFF), Color(0x80FFFFFF)), r.topLeft, r.bottomRight),
+                    alpha = l, style = androidx.compose.ui.graphics.drawscope.Stroke(px(1.2f)))
+            })
+            // Under the lens the icons are yellow and magnified.
+            TabIcons(
+                { Accent },
+                Modifier.drawWithContent {
+                    if (lift.value > 0f) clipPath(lensPath(frame())) { this@drawWithContent.drawContent() }
+                }.graphicsLayer {
+                    alpha = lift.value; scaleX = 1.2f; scaleY = 1.2f
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (bw > 0f) frame().center.x / bw else 0.5f, 0.5f)
+                },
+                decorative = true,
+            )
+        }
+        // For TalkBack: each tab is a button of its own.
         Row(Modifier.fillMaxSize()) {
             tabs.forEachIndexed { i, tab ->
-                val on = i == selected
-                val tint by animateColorAsState(if (on) Color.Black else Color(0xFFBDBDBD), tween(200), label = "tab-tint")
-                // The chosen tab's icon hops a little.
-                val hop = remember { Animatable(0f) }
-                LaunchedEffect(on) { if (on) { hop.snapTo(1f); hop.animateTo(0f, spring(dampingRatio = 0.35f, stiffness = 380f)) } }
-                Box(
-                    Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
-                        .clickable(onClickLabel = tab.title, role = Role.Tab) { onSelect(i) }
-                        .semantics { contentDescription = tab.title; this.selected = on },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(ImageVector.vectorResource(tab.icon), null, tint = tint,
-                        modifier = Modifier.size(24.dp).graphicsLayer { translationY = -hop.value * 8f; scaleX = 1f + hop.value * 0.15f; scaleY = scaleX })
-                }
+                Box(Modifier.weight(1f).fillMaxHeight().semantics {
+                    contentDescription = tab.title; this.selected = i == selected; role = Role.Tab
+                    onClick(tab.title) { select(i); true }
+                })
             }
         }
     }
+}
+
+@Composable
+private fun TabIcons(tint: (Int) -> Color, modifier: Modifier, decorative: Boolean = true) {
+    Row(modifier.fillMaxSize().clearAndSetSemantics {}) {
+        tabs.forEachIndexed { i, tab ->
+            Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                Icon(ImageVector.vectorResource(tab.icon), null, tint = tint(i), modifier = Modifier.size(24.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Keeps a lens centred at [x] inside lo..hi. Where it would stick out, its outer edge stays on the bound and it gets
+ * narrower by how far the finger pushes on (down to 60%), bulging up and down a little. Returns centre, width, height.
+ */
+private fun squash(x: Float, width: Float, height: Float, lo: Float, hi: Float): Triple<Float, Float, Float> {
+    val over = maxOf(lo - (x - width / 2), (x + width / 2) - hi, 0f)
+    if (over <= 0f) return Triple(x, width, height)
+    val w = maxOf(width * 0.6f, width - over * 0.85f)
+    val squeeze = 1f - w / width
+    return Triple(if (x < (lo + hi) / 2) lo + w / 2 else hi - w / 2, w, height * (1f + squeeze * 0.2f))
 }
 
 private val androidx.navigation.NavDestination.hierarchy get() = generateSequence(this) { it.parent }

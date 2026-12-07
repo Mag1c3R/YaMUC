@@ -41,6 +41,9 @@ class App : Application() {
     private val known = ConcurrentHashMap<String, Track>()
     private val _likes = MutableStateFlow<Set<String>>(emptySet())
     val likes: StateFlow<Set<String>> = _likes
+    private val _searchHistory = MutableStateFlow<List<Track>>(emptyList())
+    /** Tracks played from search results, newest first: the «История поиска» of the search tab. */
+    val searchHistory: StateFlow<List<Track>> = _searchHistory
 
     override fun onCreate() {
         super.onCreate()
@@ -51,6 +54,10 @@ class App : Application() {
         api = Api(auth)
         lyrics = io.github.mag1c3r.ymuc.client.data.LyricsRepo(api, api.http)
         restore = Restore(this)
+        _searchHistory.value = runCatching {
+            val a = org.json.JSONArray(getSharedPreferences("settings", MODE_PRIVATE).getString("searchHistory", "[]"))
+            (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(Track::fromStored) }
+        }.getOrDefault(emptyList())
         downloads = Downloads(this, api, restore)
         downloads.replaceCensored()
         downloads.tracks.value.forEach(::remember)
@@ -98,6 +105,15 @@ class App : Application() {
         scope.launch {
             runCatching { api.setLiked(uid, track.id, liked) }.onFailure { _likes.update { s -> if (liked) s - track.id else s + track.id } }
         }
+    }
+
+    fun addToSearchHistory(t: Track) = saveSearchHistory(listOf(t) + _searchHistory.value.filter { it.id != t.id })
+    fun removeFromSearchHistory(id: String) = saveSearchHistory(_searchHistory.value.filter { it.id != id })
+    fun clearSearchHistory() = saveSearchHistory(emptyList())
+    private fun saveSearchHistory(list: List<Track>) {
+        _searchHistory.value = list.take(50)
+        val a = org.json.JSONArray(); _searchHistory.value.forEach { a.put(it.toJson()) }
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putString("searchHistory", a.toString()).apply()
     }
 
     fun signOut() {
