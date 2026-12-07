@@ -18,6 +18,11 @@ data class Track(
     /** The mod can play it from its base. */
     val inBase: Boolean = false,
     val explicit: Boolean = false,
+    /** Loudness from Yandex (r128): integrated, LUFS, and the true peak, dBTP. */
+    val lufs: Double? = null,
+    val peakDb: Double? = null,
+    /** Where Yandex says the track starts to fade out, seconds. */
+    val fadeOutS: Double? = null,
 ) {
     val fullTitle: String get() = if (version.isNullOrBlank()) title else "$title ($version)"
     val artistLine: String get() = artists.joinToString(", ") { it.name }.ifEmpty { "Неизвестный исполнитель" }
@@ -28,6 +33,7 @@ data class Track(
         .put("artists", JSONArray().apply { artists.forEach { put(JSONObject().put("id", it.id).put("name", it.name)) } })
         .put("coverUri", coverUri).put("durationMs", durationMs).put("available", available)
         .put("inBase", inBase).put("explicit", explicit)
+        .apply { lufs?.let { put("lufs", it) }; peakDb?.let { put("peakDb", it) }; fadeOutS?.let { put("fadeOutS", it) } }
 
     companion object {
         fun fromStored(o: JSONObject): Track? {
@@ -38,7 +44,9 @@ data class Track(
             return Track(id, o.optString("albumId").ifEmpty { null }.takeIf { it != "null" }, o.optString("title"),
                 o.optString("version").ifEmpty { null }.takeIf { it != "null" }, artists,
                 o.optString("coverUri").ifEmpty { null }.takeIf { it != "null" }, o.optLong("durationMs"),
-                o.optBoolean("available", true), o.optBoolean("inBase"), o.optBoolean("explicit"))
+                o.optBoolean("available", true), o.optBoolean("inBase"), o.optBoolean("explicit"),
+                o.optDouble("lufs").takeIf { !it.isNaN() }, o.optDouble("peakDb").takeIf { !it.isNaN() },
+                o.optDouble("fadeOutS").takeIf { !it.isNaN() })
         }
     }
 }

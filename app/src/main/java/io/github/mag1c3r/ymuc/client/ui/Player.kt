@@ -567,9 +567,12 @@ private fun SeekBar(
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     var touching by remember { mutableStateOf(false) }
     val springy = spring<Dp>(dampingRatio = 0.72f, stiffness = 380f)
-    val line by animateDpAsState(if (touching) 16.dp else 7.dp, springy, label = "seek-line")
-    val pad by animateDpAsState(if (touching) 0.dp else 9.dp, springy, label = "seek-pad")
-    val drop by animateDpAsState(if (touching) 3.dp else 0.dp, springy, label = "seek-drop")
+    // The spring overshoots its target: the sizes are kept from going below zero (a negative padding crashes).
+    val lineA by animateDpAsState(if (touching) 16.dp else 7.dp, springy, label = "seek-line")
+    val padA by animateDpAsState(if (touching) 0.dp else 9.dp, springy, label = "seek-pad")
+    val dropA by animateDpAsState(if (touching) 3.dp else 0.dp, springy, label = "seek-drop")
+    val line = lineA.coerceAtLeast(1.dp); val pad = padA.coerceAtLeast(0.dp); val drop = dropA.coerceAtLeast(0.dp)
+    val current by androidx.compose.runtime.rememberUpdatedState(value)
     val rest by animateColorAsState(if (touching) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.16f), tween(250), label = "seek-rest")
     val played by animateColorAsState(if (touching) Accent else Accent.copy(alpha = 0.88f), tween(250), label = "seek-played")
     val times by animateColorAsState(if (touching) Color.White else Color.White.copy(alpha = 0.6f), tween(250), label = "seek-times")
@@ -585,16 +588,22 @@ private fun SeekBar(
                 }
                 .pointerInput(Unit) {
                     awaitEachGesture {
-                        // Under the finger the line spans the whole width.
-                        fun at(x: Float) = (x / size.width).coerceIn(0f, 1f)
+                        // The bar is dragged, not pointed at: it moves from where it was by as much as the finger
+                        // moves (the whole width is the whole track); a touch alone seeks nowhere.
                         val down = awaitFirstDown()
+                        val from = current; val x0 = down.position.x
                         touching = true
                         haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                        down.consume(); change(at(down.position.x))
+                        down.consume()
+                        var moved = false
                         while (true) {
                             val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                             if (!c.pressed) break
-                            c.consume(); change(at(c.position.x))
+                            c.consume()
+                            val dx = c.position.x - x0
+                            if (!moved && kotlin.math.abs(dx) < viewConfiguration.touchSlop / 2) continue
+                            moved = true
+                            change((from + dx / size.width).coerceIn(0f, 1f))
                         }
                         touching = false
                         done()

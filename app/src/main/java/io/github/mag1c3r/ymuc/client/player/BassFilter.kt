@@ -17,7 +17,9 @@ import kotlin.math.sqrt
 
 /**
  * A deck's DJ controls, on the player's own audio:
- *  - [lowDb]: the bass knob, a low shelf at 180 Hz (0 = untouched, −26 = bass gone);
+ *  - [low], [mid], [high]: the three bands of an isolator (Linkwitz–Riley crossovers at 200 Hz and 2.5 kHz), each
+ *    0…1 (1 = untouched, 0 = gone);
+ *  - [trimDb]: the level, to match the next track's loudness to this one's;
  *  - [highPassHz]: the filter knob, a high-pass that sweeps up to thin the track out (0 = off);
  *  - [dry]: the track itself (1) or nothing of it (0), while its echo rings on;
  *  - [echoSend]: how much goes into the echo, a delay of [echoMs] that repeats and fades.
@@ -25,23 +27,35 @@ import kotlin.math.sqrt
  */
 @OptIn(UnstableApi::class)
 class BassFilter : BaseAudioProcessor() {
-    @Volatile var lowDb = 0f
+    @Volatile var low = 1f
+    @Volatile var mid = 1f
+    @Volatile var high = 1f
+    @Volatile var trimDb = 0f
     @Volatile var highPassHz = 0f
     @Volatile var dry = 1f
     @Volatile var echoSend = 0f
     @Volatile var echoMs = 500f
 
-    /** Back to rest. */
-    fun rest() { lowDb = 0f; highPassHz = 0f; dry = 1f; echoSend = 0f }
+    /** Back to rest (the level stays: it eases back on its own after a mix). */
+    fun rest() { low = 1f; mid = 1f; high = 1f; highPassHz = 0f; dry = 1f; echoSend = 0f }
+    fun restAll() { rest(); trimDb = 0f }
+    val atRest get() = low == 1f && mid == 1f && high == 1f && highPassHz == 0f && dry == 1f && echoSend == 0f
+
+    /** How loud the sound is coming in and going out (peaks, slowly falling), for the check after a mix. */
+    @Volatile var inLevel = 0f; private set
+    @Volatile var outLevel = 0f; private set
+    /** When sound last went through, ms of [android.os.SystemClock.elapsedRealtime]. */
+    @Volatile var heardAt = 0L; private set
 
     private var rate = 44100
     private var channels = 2
     private var float = false
-    private var curLow = 0f
+    private var curBands = floatArrayOf(1f, 1f, 1f)
+    private var curTrim = 1f
     private var curHp = 0f
     private var curDry = 1f
     private var curSend = 0f
-    private val shelf = Biquad()
+    private val lp1 = Biquad(); private val lp2 = Biquad(); private val hp1 = Biquad(); private val hp2 = Biquad()
     private val hp = Biquad()
     private var echo = FloatArray(0)
     private var echoAt = 0
@@ -52,7 +66,8 @@ class BassFilter : BaseAudioProcessor() {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         rate = inputAudioFormat.sampleRate; channels = inputAudioFormat.channelCount.coerceIn(1, 8)
         float = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
-        shelf.lowShelf(curLow, rate); hp.highPass(curHp, rate)
+        lp1.lowPass(200f, rate); lp2.lowPass(200f, rate); hp1.highPass(2500f, rate); hp2.highPass(2500f, rate)
+        hp.highPass(curHp, rate)
         echo = FloatArray((rate * 1.6).toInt() * channels); echoAt = 0
         return inputAudioFormat
     }
@@ -69,13 +84,13 @@ class BassFilter : BaseAudioProcessor() {
         while (done < frames) {
             val block = minOf(128, frames - done)
             val blockS = block.toFloat() / rate
-            // Bass: 26 dB in 60 ms (the swap is quick but never a click). Filter: glides in octaves.
-            val lowT = lowDb
-            if (curLow != lowT) {
-                val step = 26f * blockS / 0.06f
-                curLow = if (abs(lowT - curLow) <= step) lowT else curLow + step * Math.signum(lowT - curLow)
-                shelf.lowShelf(curLow, rate)
-            }
+            // Bands: all the way in 60 ms at most (a bass swap is quick but never a click). Filter: glides in octaves.
+            val b0 = curBands.copyOf()
+            val targets = floatArrayOf(low, mid, high)
+            for (k in 0..2) curBands[k] = b0[k] + (targets[k] - b0[k]).coerceIn(-blockS / 0.06f, blockS / 0.06f)
+            val t0 = curTrim; val tT = 10f.pow(trimDb.coerceIn(-24f, 12f) / 20f)
+            curTrim = t0 + (tT - t0).coerceIn(-blockS / 0.2f, blockS / 0.2f)
+            val split = b0.any { it != 1f } || curBands.any { it != 1f }
             val hpT = highPassHz
             if (curHp != hpT) {
                 curHp = when {
@@ -96,12 +111,18 @@ class BassFilter : BaseAudioProcessor() {
             curDry = d0 + dStep; curSend = s0 + sStep
             val echoOn = s0 > 0f || curSend > 0f || echoEnergy > 1e-7f
             var energy = 0f
+            var pin = 0.0; var pout = 0.0
             for (f in 0 until block) {
                 val g = (f + 1f) / block
-                val gd = d0 + dStep * g; val gs = s0 + sStep * g
+                val gd = (d0 + dStep * g) * (t0 + (curTrim - t0) * g); val gs = s0 + sStep * g
+                val gl = b0[0] + (curBands[0] - b0[0]) * g; val gm = b0[1] + (curBands[1] - b0[1]) * g; val gh = b0[2] + (curBands[2] - b0[2]) * g
                 for (c in 0 until channels) {
                     val x = if (float) input.float.toDouble() else input.short / 32768.0
-                    var y = shelf.run(x, c)
+                    if (abs(x) > pin) pin = abs(x)
+                    // Low and high from the crossovers (always run, so they are settled when a band moves), the mid is
+                    // what is left: all at 1 is the sound itself.
+                    val lo = lp2.run(lp1.run(x, c), c); val hi = hp2.run(hp1.run(x, c), c)
+                    var y = if (split) gl * lo + gm * (x - lo - hi) + gh * hi else x
                     if (curHp > 0f) y = hp.run(y, c)
                     var o = y * gd
                     if (echoOn) {
@@ -112,19 +133,22 @@ class BassFilter : BaseAudioProcessor() {
                         energy += e * e
                         o += e * 0.8
                     }
+                    if (abs(o) > pout) pout = abs(o)
                     if (float) out.putFloat(o.toFloat()) else out.putShort((o * 32768.0).coerceIn(-32768.0, 32767.0).toInt().toShort())
                 }
                 if (echoOn) { echoAt += channels; if (echoAt >= echo.size) echoAt = 0 }
             }
             if (echoOn) echoEnergy = energy / (block * channels)
+            inLevel = maxOf(pin.toFloat(), inLevel * 0.995f); outLevel = maxOf(pout.toFloat(), outLevel * 0.995f)
             done += block
         }
+        heardAt = android.os.SystemClock.elapsedRealtime()
         inputBuffer.position(inputBuffer.limit())
         out.flip()
     }
 
-    override fun onFlush() { shelf.clear(); hp.clear(); echo.fill(0f); echoEnergy = 0f }
-    override fun onReset() { onFlush(); rest(); curLow = 0f; curHp = 0f; curDry = 1f; curSend = 0f }
+    override fun onFlush() { lp1.clear(); lp2.clear(); hp1.clear(); hp2.clear(); hp.clear(); echo.fill(0f); echoEnergy = 0f }
+    override fun onReset() { onFlush(); curBands = floatArrayOf(low, mid, high); curHp = 0f; curDry = 1f; curSend = 0f }
 
     /** One RBJ biquad per channel. Identity until it is told otherwise. */
     private class Biquad {
@@ -138,18 +162,12 @@ class BassFilter : BaseAudioProcessor() {
         }
         fun clear() { x1.fill(0.0); x2.fill(0.0); y1.fill(0.0); y2.fill(0.0) }
 
-        fun lowShelf(db: Float, rate: Int) {
-            if (db == 0f) { b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0; return }
-            val a = 10.0.pow(db / 40.0)
-            val w = 2 * Math.PI * 180.0 / rate
-            val cw = cos(w); val alpha = sin(w) / 2 * sqrt(2.0)
-            val s = 2 * sqrt(a) * alpha
-            val a0 = (a + 1) + (a - 1) * cw + s
-            b0 = a * ((a + 1) - (a - 1) * cw + s) / a0
-            b1 = 2 * a * ((a - 1) - (a + 1) * cw) / a0
-            b2 = a * ((a + 1) - (a - 1) * cw - s) / a0
-            a1 = -2 * ((a - 1) + (a + 1) * cw) / a0
-            a2 = ((a + 1) + (a - 1) * cw - s) / a0
+        fun lowPass(hz: Float, rate: Int) {
+            val w = 2 * Math.PI * hz.coerceAtMost(rate * 0.45f) / rate
+            val cw = cos(w); val alpha = sin(w) / (2 * 0.70710678)
+            val a0 = 1 + alpha
+            b0 = (1 - cw) / 2 / a0; b1 = (1 - cw) / a0; b2 = (1 - cw) / 2 / a0
+            a1 = -2 * cw / a0; a2 = (1 - alpha) / a0
         }
 
         fun highPass(hz: Float, rate: Int) {

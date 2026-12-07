@@ -92,8 +92,21 @@ object Listen {
      * mostly noise or drums (its profile flat), which clashes with nothing.
      */
     fun harmony(a: FloatArray?, b: FloatArray?): Double? {
-        if (a == null || b == null || a.size != 12 || b.size != 12 || !tonal(a) || !tonal(b)) return null
+        if (a == null || b == null || a.size != 12 || b.size != 12 || !clear(a) || !clear(b)) return null
         return correlation(DoubleArray(12) { a[it].toDouble() }, DoubleArray(12) { b[it].toDouble() })
+    }
+
+    /** Notes clear enough to judge a key by: a strong spread, and a profile that looks like a key (rap over a
+     *  drum loop, or noise, has a weak, shapeless profile and is not judged). */
+    fun clear(c: FloatArray): Boolean {
+        val m = c.sum() / 12
+        if (m <= 0) return false
+        val sd = sqrt(c.fold(0f) { acc, v -> acc + (v - m) * (v - m) } / 12)
+        if (sd / m < 0.3f) return false
+        val x = DoubleArray(12) { c[it].toDouble() }
+        var best = -2.0
+        for (t in 0 until 12) for (prof in listOf(MAJOR, MINOR)) best = maxOf(best, correlation(x, DoubleArray(12) { prof[(it - t + 12) % 12] }))
+        return best >= 0.6
     }
 
     /** The profile has notes in it: its spread is a fifth of its mean or more. */

@@ -253,6 +253,7 @@ class Api(private val auth: Auth) {
             val id = o.idString() ?: o.optString("id").substringBefore(':').takeIf { ID.matches(it) } ?: return null
             val album = o.optJSONArray("albums").objects().firstOrNull()
             val cover = o.optString("coverUri").ifEmpty { album?.optString("coverUri").orEmpty() }.ifEmpty { null }
+            val r128 = o.optJSONObject("r128")
             return Track(
                 id = id,
                 albumId = album?.idString(),
@@ -263,6 +264,9 @@ class Api(private val auth: Auth) {
                 durationMs = o.optLong("durationMs"),
                 available = o.optBoolean("available", true),
                 explicit = o.optString("contentWarning") == "explicit",
+                lufs = r128?.optDouble("i")?.takeIf { !it.isNaN() },
+                peakDb = r128?.optDouble("tp")?.takeIf { !it.isNaN() },
+                fadeOutS = o.optJSONObject("fade")?.optDouble("outStart")?.takeIf { !it.isNaN() && it > 0 },
             )
         }
 

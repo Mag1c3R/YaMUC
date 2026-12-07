@@ -38,17 +38,24 @@ class Deck(val player: ExoPlayer, val fx: BassFilter)
  * track [b] gets the same queue, waits on the next track at its cue point and joins in; when the mix is
  * over, [b] becomes the session's player as it is. The music never stops or jumps at the hand-over.
  *
- * Automix works the way a DJ mixes. The moment that matters is the swap: the downbeat where the playing
- * track's loud part ends, and where the next track's loud part (its drop) comes in.
- *  - Blend, when both tempos are steady and within 8 % (or double/half): the next track is sped to this
- *    one's tempo and its beats are held on this one's. Its intro plays under the last 4–8 bars with its bass
- *    cut; on the swap the basses change places; then the old track is filtered out over 4 bars.
- *  - Echo out, when the beats would clash: a quiet intro may still lie under the end, but the old track
- *    leaves within a bar: its filter sweeps up, its last beat goes into an echo, and on the swap the next
- *    track's drop comes in while the echo dies away.
- * Tempo: the two tracks meet halfway. Over the 8 bars before the mix the playing track eases to the
- * tempo between its own and the next one's (or its double/half); the next track plays at that tempo through
- * the mix and eases back to its own after it. Each moves at most ~20 %, its pitch kept.
+ * Automix works the way a DJ mixes (the same rules as the iPhone app's):
+ *  - Cue points on phrases: the swap, where the basses change places, is the last 8-bar phrase start before this
+ *    track's music ends; the mix starts 16 bars before it (8 when there is no room), and the next track's drop
+ *    (or a phrase next to it) lands on the swap.
+ *  - The tempo: the playing track rides to the next one's, at most ±8 % (or its double/half). Further apart, no
+ *    blend: a DJ cut on a phrase (below). Without any beat at all: an 8-second equal-power crossfade.
+ *  - The blend runs on an isolator: the next track's highs come in over the first 30 % of the overlap, the mids
+ *    change over in the middle, the basses on the swap (about 85 %), with asymmetric equal-power curves; over the
+ *    2 bars before the swap a high-pass filter takes this track's bass and body away, so the next one's bass lands;
+ *    then what is left of this track fades. Keys that clash get the mids swapped cleanly on a beat instead.
+ *  - Every way to lay it (which phrase, 16 or 8 bars, which phrase of the next track, the mids) is scored on
+ *    tempo, keys, voices singing over each other, phrases and length; below 0.55 it is a DJ cut. The chosen one
+ *    is checked by laying both tracks' onsets on each other: the beats must meet within 25 ms all the way; when
+ *    the onsets are too faint to tell, the plan loses 0.10.
+ *  - The DJ cut: a high-pass filter sweeps up over this track's last 4 bars before a phrase start, an echo of a beat
+ *    takes the last bar; on the phrase start this track's sound stops and the echo rings out, while the next track
+ *    comes in on a downbeat, whole (on its drop when that is near its start). Not in the middle of a sung line.
+ *  - Both play equally loud: the next track's level is matched to this one's by Yandex's loudness (r128).
  * Crossfade is a plain 6-second equal-power fade.
  */
 @OptIn(UnstableApi::class)
@@ -61,7 +68,7 @@ class Mixer(
     /** Listeners that belong to the session's player; they move to the other deck at the hand-over. */
     private val playerListeners: List<Player.Listener>,
 ) {
-    private enum class Style(val label: String) { FADE("Кроссфейд"), BLEND("Бас-свап эквалайзером"), ECHO("Эхо и фильтр") }
+    private enum class Style(val label: String) { FADE("Кроссфейд"), BLEND("Сведение по полосам"), DJ("Фильтр и эхо") }
 
     private class Plan(
         val current: String, val next: String, val nextIndex: Int, val kind: Transition, val durationMs: Long,
@@ -73,6 +80,10 @@ class Mixer(
         val rate: Float, val beatMs: Double, val aligned: Boolean, val style: Style,
         /** This track's speed once it has reached the next one's tempo. */
         val outSpeed: Float = 1f,
+        /** The mids change over between these, on the playing track (a beat apart: a clean swap, for clashing keys). */
+        val midFrom: Long = 0, val midTo: Long = 0,
+        /** The next track's level and this one's during the mix, dB, so that both sound as loud. */
+        val trimIn: Float = 0f, val trimOut: Float = 0f,
     ) {
         /** The tempo glides from this track's to the next one's between the mix start and the swap, both decks
          *  locked together: (this track's speed, the next one's) at [pos]. Before and after, nothing changes. */
@@ -84,6 +95,13 @@ class Mixer(
         val length get() = (end - start).coerceAtLeast(1)
         /** The next track's position when the mix ends. */
         val nextEnd get() = nextStart + ((end - inAt) * rate).toLong()
+    }
+
+    private companion object {
+        /** The most a track's tempo is changed: past it the stretch is heard. */
+        const val MAX_STRETCH = 0.08
+        /** A blend below this score is not worth it: a DJ cut instead. */
+        const val CONFIDENCE_MIN = 0.55
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -104,6 +122,8 @@ class Mixer(
     /** How many times the mix changed a deck's speed (each change is a tiny seam in the sound). */
     private var speedSets = 0
     private var rampAt = 0L
+    private var trimFrom = 0f
+    private var trimAt = 0L
     private var holdUntil = 0L
 
     private val listener = object : Player.Listener {
@@ -153,6 +173,7 @@ class Mixer(
     }
 
     private fun step() {
+        if (!mixing) guard()
         val p = a.player
         // After an automix that changed the tempo, the track eases back to its own speed.
         if (!mixing && rampAt > 0) {
@@ -160,6 +181,12 @@ class Mixer(
             val smooth = k * k * (3 - 2 * k)
             p.playbackParameters = PlaybackParameters(rampFrom + (1f - rampFrom) * smooth)
             if (k >= 1f) rampAt = 0
+        }
+        // The next track's level was matched to the last one's for the mix; it eases back to its own over 20 s.
+        if (!mixing && trimAt > 0) {
+            val k = ((SystemClock.elapsedRealtime() - trimAt) / 20_000f).coerceIn(0f, 1f)
+            a.fx.trimDb = trimFrom * (1 - k * k * (3 - 2 * k))
+            if (k >= 1f) { trimAt = 0; a.fx.trimDb = 0f }
         }
         if (mixing) { mixStep(); return }
         val mode = app.transitions.mode.value
@@ -203,8 +230,8 @@ class Mixer(
                 val end = duration - 250
                 Plan(current, next, nextIndex, kind, duration, end - 6000, end - 3000, end, 0, end - 6000, 1f, 0.0, false, Style.FADE)
             } else withContext(Dispatchers.IO) {
-                val out = Analyzer.analyze(app, current, duration - 60_000, duration, ending = true)
-                val inn = Analyzer.analyze(app, next, 0, 60_000, ending = false)
+                val out = Analyzer.analyze(app, current, duration - 90_000, duration, ending = true)
+                val inn = Analyzer.analyze(app, next, 0, 75_000, ending = false)
                 automix(current, next, nextIndex, duration, out, inn)
             }
             if (planningFor == key) { plan = made; planningFor = null; if (plans.size > 20) plans.clear(); plans[key] = made }
@@ -212,115 +239,190 @@ class Mixer(
     }
 
     private fun automix(current: String, next: String, nextIndex: Int, duration: Long, out: Features?, inn: Features?): Plan {
-        // The tempo ratio, or of its double or half, whichever is nearest (a 70 BPM track mixes with a 140 one).
-        // Like a DJ riding the pitch: this track speeds up or slows down all the way to the next one's tempo
-        // (up to ×1.5), and the next one comes in at its own; then the beats are laid on each other.
-        var rate = 1f; var outSpeed = 1f
-        val ratio = if (out != null && inn != null && out.bpm > 0 && inn.bpm > 0)
+        val outT = app.track(current); val inT = app.track(next)
+        val (trimIn, trimOut) = loudness(outT, inT, out, inn)
+        // The tempo ratio, or of its double or half, whichever is nearest (a 70 BPM track mixes with a 140 one). The
+        // playing track rides to the next one's tempo; past ±8 % that would be heard, so then no blend at all.
+        val ratio0 = if (out != null && inn != null && out.bpm > 0 && inn.bpm > 0)
             listOf(1.0, 2.0, 0.5).map { out.bpm / (inn.bpm * it) }.minBy { abs(ln(it)) } else 1.0
-        val matched = out != null && inn != null && abs(ln(ratio)) <= ln(1.5)
-        if (matched) { rate = ratio.toFloat(); outSpeed = (1 / ratio).toFloat() }
-        val aligned = matched && out?.hasGrid == true && inn?.hasGrid == true
-        val beat = out?.beatMs?.takeIf { it > 0 } ?: 500.0
-        val bar = (4 * beat).toLong()
+        val stretchOk = out != null && inn != null && out.bpm > 0 && inn.bpm > 0 && abs(ln(ratio0)) <= ln(1 + MAX_STRETCH)
+        // Where this track's music ends: its loud part, or where Yandex says it starts to fade.
+        val fadeAt = outT?.fadeOutS?.let { (it * 1000).toLong() }?.takeIf { it > duration / 2 && it < duration }
+        val outEnd = minOf(out?.bodyEndMs ?: (duration - 4000), fadeAt ?: duration, duration - 1000)
         val earliest = maxOf(duration / 3, 20_000L)
-        // The swap: the downbeat where this track's loud part ends.
-        var swap = out?.let { if (it.hasGrid) it.nearestBar(it.bodyEndMs.toDouble()).toLong() else it.bodyEndMs } ?: (duration - 4000)
-        swap = swap.coerceIn(earliest + bar, duration - 1000)
-        // The next track's drop, on its own downbeat, and the intro before it.
-        val first = inn?.firstSoundMs ?: 0L
-        var drop = inn?.let { if (it.hasGrid) it.nearestBar(it.bodyStartMs.toDouble()).toLong() else it.bodyStartMs } ?: first
-        drop = drop.coerceAtLeast(first)
-        val intro = drop - first
-        val quietIntro = intro > 2000 && (inn?.introDb ?: 0.0) <= -9.0
-        // A layout: where the mix starts, where the next track comes in, where it ends, and where it is cued.
-        data class Layout(val style: Style, val start: Long, val inAt: Long, val end: Long, val nextStart: Long)
-        fun layout(style: Style, lead: Double, tail: Double, under: Boolean): Layout {
-            val start: Long; val inAt: Long; val end: Long
-            if (style == Style.BLEND) {
-                start = (swap - (lead * bar).toLong()).coerceAtLeast(earliest); inAt = start
-                end = minOf(swap + (tail * bar).toLong(), duration - 300)
-            } else {
-                // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
-                start = when {
-                    under -> (swap - (intro / bar).coerceIn(if (matched) 4 else 1, 8) * bar).coerceAtLeast(earliest)
-                    matched -> (swap - 8 * bar).coerceAtLeast(earliest)
-                    else -> swap - bar
+
+        // Without any beat: an 8-second equal-power crossfade where the music ends, tempos untouched.
+        fun fade(why: String): Plan {
+            val end = minOf(outEnd, duration - 300); val start = end - 8000
+            val nextStart = ((inn?.firstSoundMs ?: 0L) - 100).coerceAtLeast(0)
+            Log.i("YMUC", "automix plan: $current→$next FADE ${start}-${end} (8 s) next from $nextStart, trim in ${"%.1f".format(trimIn)} dB — $why")
+            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, start, start + 4000, end, nextStart, start, 1f, out?.beatMs ?: 500.0,
+                false, Style.FADE, trimIn = trimIn)
+        }
+        // When no blend fits: a DJ cut on a phrase. This track is thinned out by a filter over its last 4 bars and
+        // echoes out on the last one; on the phrase start its sound stops and the echo rings on, while the next track
+        // comes in on a downbeat at full strength. Each plays at its own tempo, so they never have to agree.
+        fun fallback(why: String, best: Double? = null): Plan {
+            val o = out
+            if (o == null || !o.hasGrid) return fade(why)
+            val bar = 4 * o.beatMs
+            val sure = o.phraseSure >= 0.15
+            val unit = if (sure) 8 * bar else 4 * bar
+            val x0 = if (sure) o.phraseAtOrBefore(outEnd.toDouble()) else o.barAtOrBefore(outEnd.toDouble())
+            // Not in the middle of a sung line: up to two phrases earlier while a voice runs over the cut, else the
+            // nearest bar before it where the voice rests.
+            var x = x0; var shift = 0
+            val tries = (0..2).map { x0 - it * unit } + (1..15).map { x0 - it * bar }.filter { b -> (0..2).none { abs(b - (x0 - it * unit)) < 1 } }
+            for ((k, c) in tries.withIndex()) {
+                if (c - 4 * bar < earliest) continue
+                if (!o.voiced(c - 600) && !o.voiced(c + 300)) { x = c; shift = k; break }
+            }
+            if (x - 4 * bar < earliest) return fade(why)
+            val end = minOf(x + 2 * bar, duration - 300.0)
+            val i = inn
+            val drop = i != null && i.hasGrid && i.bodyStartMs - i.firstSoundMs <= 16_000
+            val nextStart = when {
+                i == null -> 0.0
+                !i.hasGrid -> maxOf(0.0, i.firstSoundMs - 50.0)
+                // On the beat nearest to where it gets loud (a bar would do, but a grid a beat or two off lands it early).
+                drop -> maxOf(i.firstSoundMs.toDouble(), i.downbeatMs + Math.round((i.bodyStartMs - i.downbeatMs) / i.beatMs) * i.beatMs)
+                else -> i.barAtOrAfter(i.firstSoundMs.toDouble())
+            }
+            Log.i("YMUC", "automix plan: $current→$next DJ cut ${x.toLong()} (filter from ${(x - 4 * bar).toLong()}, echo out to ${end.toLong()}) " +
+                "phrase ${o.onPhrase(x)}, try $shift, voice at cut ${o.voiced(x - 600) || o.voiced(x + 300)}; next from ${nextStart.toLong()} " +
+                "(${if (drop) "its drop" else "first downbeat"}), trim in ${"%.1f".format(trimIn)} dB — $why${best?.let { " (best blend ${"%.2f".format(it)})" } ?: ""}")
+            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, (x - 4 * bar).toLong(), x.toLong(), end.toLong(), nextStart.toLong(),
+                x.toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn)
+        }
+        if (out == null || inn == null) return fallback("not analysed")
+        if (!stretchOk) return fallback("tempo ${"%.1f".format(out.bpm)}/${"%.1f".format(inn.bpm)} is more than ±8 % apart")
+        if (!out.hasGrid || !inn.hasGrid) return fallback("no beat grid")
+        val o = out; val i = inn
+
+        val beat = o.beatMs; val bar = 4 * beat; val phrase = 8 * bar
+        val first = i.firstSoundMs.toDouble()
+        val drop = maxOf(first, i.nearestBar(i.bodyStartMs.toDouble()))
+        // The swap (the basses change places) goes on the last phrase start before the end of the music.
+        val swap0 = if (o.phraseSure >= 0.15) o.phraseAtOrBefore(outEnd.toDouble()) else o.barAtOrBefore(outEnd.toDouble())
+
+        class Cand(val shift: Int, val lead: Int, val start: Double, val swap: Double, val end: Double, var nextStart: Double, val hardMid: Boolean,
+                   val midFrom: Double, val midTo: Double, var rate: Double, val score: Double, val parts: String)
+        val cands = ArrayList<Cand>()
+        for (shift in 0..2) for (lead in listOf(16, 8)) {
+            val swap = swap0 - shift * phrase
+            val start = swap - lead * bar
+            if (start < earliest) continue
+            val tail = maxOf(2, Math.round(lead * 0.15 / 0.85).toInt())
+            val end = minOf(swap + tail * bar, duration - 300.0)
+            val len = end - start
+            val nbar = 4 * i.beatMs
+            for (anchor in listOf(drop, drop + 8 * nbar, drop - 8 * nbar).filter { it >= first }.distinct()) {
+                var nextStart = anchor - (swap - start) * ratio0
+                if (nextStart < 0) nextStart += Math.ceil(-nextStart / nbar) * nbar
+                val landed = nextStart + (swap - start) * ratio0
+                fun inTime(p: Double) = nextStart + (p - start) * ratio0
+                for (hard in listOf(false, true)) {
+                    val m = o.barAtOrBefore(start + len / 2 + bar / 2)
+                    val midFrom = if (hard) m - beat / 2 else start + 0.35 * len
+                    val midTo = if (hard) m + beat / 2 else start + 0.65 * len
+                    // Tempo: how far it rides, and whether both beats were steady.
+                    val tq = 1 - abs(ln(ratio0)) / ln(1 + MAX_STRETCH)
+                    val t = (0.5 + 0.5 * tq) * (if (o.steady && i.steady) 1.0 else 0.6)
+                    // Keys: only where both tracks' notes are heard together. A clean mid swap keeps them apart.
+                    val h = Listen.harmony(o.notes(start, swap), i.notes(inTime(start), inTime(swap)))
+                    val hs = if (hard) 0.75 else h?.let { ((it + 0.1) / 0.6).coerceIn(0.0, 1.0) } ?: 0.7
+                    // Voices: seconds where both sing while both mids are up; with a clean swap, a line cut off at it.
+                    var v = 0.0; var p = midFrom
+                    if (!hard) while (p < midTo) { if (o.voiced(p) && i.voiced(inTime(p))) v += 0.5; p += 500.0 }
+                    else { p = m - 1000; while (p < m + 1000) { if (o.voiced(p)) v += 0.25; if (i.voiced(inTime(p))) v += 0.25; p += 500.0 } }
+                    val vs = 1 - minOf(1.0, v / 3)
+                    val ph = 0.5 * (if (o.onPhrase(swap)) 1.0 else 0.5) + 0.5 * (if (i.onPhrase(landed)) 1.0 else 0.5)
+                    val ov = (((end - start) / bar - 4) / 12).coerceIn(0.0, 1.0)
+                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov - 0.04 * shift
+                    cands += Cand(shift, lead, start, swap, end, nextStart, hard, midFrom, midTo, ratio0, score,
+                        "tempo ${"%.2f".format(t)} keys ${"%.2f".format(hs)}${h?.let { "(${"%.2f".format(it)})" } ?: "(-)"} voices ${"%.2f".format(vs)}(${v}s) " +
+                        "phrase ${"%.2f".format(ph)} overlap ${"%.2f".format(ov)}")
                 }
-                // Without an intro under it the next track starts right on the swap (a moment early, silent, to be running).
-                inAt = if (under) start else swap - 300
-                end = minOf(swap + 2500, duration - 300)
-            }
-            // Cue the next track so that its drop lands on the swap; with no room before it, whole bars later.
-            var nextStart = drop - ((swap - inAt) * rate).toLong()
-            if (nextStart < 0) {
-                val nbar = inn?.beatMs?.takeIf { it > 0 }?.let { (it * 4).toLong() } ?: (bar * rate).toLong()
-                nextStart = if (aligned) nextStart + ((-nextStart + nbar - 1) / nbar) * nbar else 0
-            }
-            return Layout(style, start, inAt, end, nextStart)
-        }
-        // Where the next track is when this one is at [p] (its drop is on the swap).
-        fun inTime(l: Layout, p: Long): Double = if (p < swap) l.nextStart + (p - l.inAt) * rate.toDouble() else (drop + (p - swap)).toDouble()
-        // How long both voices sound together before and after the swap, ms. After an echo's swap only its echo is left.
-        fun voices(l: Layout): Pair<Long, Long> {
-            if (out == null || inn == null || out.voice.isEmpty() || inn.voice.isEmpty()) return 0L to 0L
-            var before = 0L; var after = 0L
-            var p = maxOf(l.inAt, l.start)
-            val until = if (l.style == Style.ECHO) swap else l.end
-            while (p < until) {
-                if (out.voiced(p.toDouble()) && inn.voiced(inTime(l, p))) { if (p < swap) before += 500 else after += 500 }
-                p += 500
-            }
-            return before to after
-        }
-        // How well the notes of what plays together go together (null: one of them is drums or noise, or unheard).
-        fun harmony(l: Layout): Double? {
-            val from = maxOf(l.inAt, l.start); val to = if (l.style == Style.ECHO) swap else minOf(l.end, swap + 2 * bar)
-            if (to - from < 2000) return null
-            return Listen.harmony(out?.notes(from.toDouble(), to.toDouble()), inn?.notes(inTime(l, from), inTime(l, to)))
-        }
-        // A DJ keeps a long blend for tracks whose keys go together and whose voices don't overlap: clashing notes
-        // get the short way (the echo, the next track on the swap); a voice over a voice gets a shorter lead and
-        // tail, the echo if even 2 bars clash.
-        var why = ""
-        var l: Layout
-        if (aligned) {
-            val leadBars = (intro / (bar * rate)).toInt().coerceIn(4, 8).toDouble()
-            l = layout(Style.BLEND, leadBars, 4.0, true)
-            val h0 = harmony(l)
-            if (h0 != null && h0 < 0.15) {
-                why = "keys clash (${"%.2f".format(h0)})"
-                l = layout(Style.ECHO, 0.0, 0.0, false)
-            } else {
-                if (h0 != null && h0 < 0.3) { l = layout(Style.BLEND, minOf(leadBars, 4.0), 2.0, true); why = "keys apart (${"%.2f".format(h0)})" }
-                var v = voices(l)
-                val alone = v
-                for (lead in listOf(4.0, 2.0)) if (v.first > 1000 && l.inAt < swap - (lead * bar).toLong() - 10) {
-                    l = layout(Style.BLEND, lead, (l.end - swap).toDouble() / bar, true); v = voices(l)
-                }
-                if (v.second > 1000) { l = layout(Style.BLEND, (swap - l.start).toDouble() / bar, 1.0, true); v = voices(l) }
-                if (v.first > 1000) { why = "voices"; l = layout(Style.ECHO, 0.0, 0.0, false) }
-                else if (v != alone) why += if (why.isEmpty()) "voices" else ", voices"
-            }
-        } else {
-            l = layout(Style.ECHO, 0.0, 0.0, quietIntro)
-            if (quietIntro) {
-                val h = harmony(l)
-                if (h != null && h < 0.15) { why = "keys clash (${"%.2f".format(h)})"; l = layout(Style.ECHO, 0.0, 0.0, false) }
-                else if (voices(l).first > 1000) { why = "voices"; l = layout(Style.ECHO, 0.0, 0.0, false) }
             }
         }
-        val style = l.style; val start = l.start; val inAt = l.inAt; val end = l.end; val nextStart = l.nextStart
-        val v = voices(l)
-        fun share(f: Features?) = if (f == null || f.voice.isEmpty()) "-" else "${f.voice.count { it >= 0.5f } * 100 / f.voice.size}%"
-        Log.i("YMUC", "automix listen: keys ${Listen.key(out?.notes(swap - 30_000.0, swap.toDouble()))}→" +
-            "${Listen.key(inn?.notes(drop.toDouble(), drop + 30_000.0))} harmony ${harmony(l)?.let { "%.2f".format(it) } ?: "-"} " +
-            "voice ${share(out)}/${share(inn)} together ${v.first}+${v.second} ms${if (why.isEmpty()) "" else " — $why"}")
-                Log.i("YMUC", "automix plan: $current→$next ${style.name} mix $start-$end swap $swap (bar ${bar}ms) " +
-            "next from $nextStart, plays at $inAt, drop $drop, ratio ${"%.3f".format(ratio)} speeds out ${"%.3f".format(outSpeed)} " +
-            "in ${"%.3f".format(rate)}→1, aligned $aligned")
-        return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, start, swap, end, nextStart, inAt, rate, beat, aligned, style,
-            outSpeed)
+        if (cands.isEmpty()) return fallback("no room for 8 bars")
+        cands.sortByDescending { it.score }
+        // Beats checked: the onsets of both, laid on each other. Confirmed, any offset and slow drift are put right and
+        // the drift must stay within 25 ms; too faint to tell (rap, vocals over little drums), the plan loses 0.10.
+        var chosen: Cand? = null; var syncNote = ""; var best = -1.0
+        for (c in cands.take(6)) {
+            if (c.score < CONFIDENCE_MIN || c.score <= best) break
+            val s = sync(o, i, c.start, c.swap, c.nextStart, c.rate, beat)
+            if (!s.sure) {
+                val sc = c.score - 0.10
+                Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} beats unconfirmed (peak ${"%.1f".format(s.z)}σ), counts as ${"%.2f".format(sc)}")
+                if (sc >= CONFIDENCE_MIN && sc > best) { best = sc; chosen = c; syncNote = "beats unconfirmed (peak ${"%.1f".format(s.z)}σ), score ${"%.2f".format(sc)}" }
+                continue
+            }
+            if (s.drift > 25) { Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} rejected, beats drift ${"%.0f".format(s.drift)} ms"); continue }
+            val r = c.rate * (1 + s.slope)
+            if (abs(ln(r)) > ln(1 + MAX_STRETCH)) continue
+            c.rate = r; c.nextStart += s.offset * r
+            best = c.score; chosen = c
+            syncNote = "beats confirmed (peak ${"%.1f".format(s.z)}σ): offset ${"%.0f".format(s.offset)} ms, drift ${"%.0f".format(s.drift)} ms fixed"
+            break
+        }
+        val c = chosen ?: return fallback(if (cands[0].score < CONFIDENCE_MIN) "low score" else "beats do not meet", cands[0].score)
+        val overlapS = (c.end - c.start) / 1000
+        Log.i("YMUC", "automix plan: $current→$next BLEND mix ${c.start.toLong()}-${c.end.toLong()} overlap ${"%.1f".format(overlapS)} s " +
+            "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier) " +
+            "mids ${if (c.hardMid) "cut on a beat" else "crossfade"} next from ${c.nextStart.toLong()} ratio ${"%.3f".format(c.rate)} " +
+            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)}: ${c.parts}; $syncNote")
+        return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, c.start.toLong(), c.swap.toLong(), c.end.toLong(), c.nextStart.toLong(),
+            c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut)
+    }
+
+    /** Levels to make the next track as loud as this one: Yandex's loudness (r128), else the measured one, which only
+     *  ever turns down. A quieter next track is not pushed past its peak; this one is turned down instead. */
+    private fun loudness(outT: io.github.mag1c3r.ymuc.client.data.Track?, inT: io.github.mag1c3r.ymuc.client.data.Track?,
+                         out: Features?, inn: Features?): Pair<Float, Float> {
+        val diff = if (outT?.lufs != null && inT?.lufs != null) outT.lufs - inT.lufs
+            else if (out != null && inn != null) minOf(0.0, out.loudDb - inn.loudDb) else 0.0
+        val want = diff.coerceIn(-9.0, 6.0)
+        val room = maxOf(0.0, -0.5 - (inT?.peakDb ?: 0.0))
+        val up = if (want > 0) minOf(want, room) else want
+        return up.toFloat() to (if (want > up) -(want - up) else 0.0).toFloat()
+    }
+
+    private class Sync(val offset: Double, val slope: Double, val drift: Double, val z: Double) { val sure get() = z >= 3.0 }
+
+    /**
+     * Lays the next track's onsets on this one's over the whole lead and finds how late it is (within half a beat): the
+     * best lag must stand at least 3σ above the others to count. Then each half on its own, near that lag: the change
+     * between them is the drift, a small tempo error.
+     */
+    private fun sync(o: Features, i: Features, start: Double, swap: Double, nextStart: Double, rate: Double, beat: Double): Sync {
+        val hop = o.hopMs
+        val a = maxOf(start, o.heardFromMs.toDouble()); val b = minOf(swap, o.heardToMs)
+        val n = ((b - a) / hop).toInt()
+        if (n < 200) return Sync(0.0, 0.0, 0.0, 0.0)
+        val x = DoubleArray(n) { o.onsetAt(a + it * hop).toDouble() }
+        fun corr(from: Int, to: Int, lag: Double): Double {
+            val m = to - from
+            val y = DoubleArray(m) { i.onsetAt(nextStart + (a + (from + it) * hop + lag - start) * rate).toDouble() }
+            var mx = 0.0; var my = 0.0
+            for (j in 0 until m) { mx += x[from + j]; my += y[j] }
+            mx /= m; my /= m
+            var dot = 0.0; var xx = 0.0; var yy = 0.0
+            for (j in 0 until m) { val u = x[from + j] - mx; val v = y[j] - my; dot += u * v; xx += u * u; yy += v * v }
+            return if (xx > 0 && yy > 0) dot / sqrt(xx * yy) else 0.0
+        }
+        val maxLag = (beat / 2 / hop).toInt()
+        val cs = DoubleArray(2 * maxLag + 1) { corr(0, n, (it - maxLag) * hop) }
+        val k = cs.indices.maxByOrNull { cs[it] } ?: return Sync(0.0, 0.0, 0.0, 0.0)
+        val mean = cs.average(); val sd = sqrt(cs.sumOf { (it - mean) * (it - mean) } / cs.size)
+        val z = if (sd > 0) (cs[k] - mean) / sd else 0.0
+        val lag = (k - maxLag) * hop
+        fun near(from: Int, to: Int) = lag + ((-6..6).maxByOrNull { corr(from, to, lag + it * hop) } ?: 0) * hop
+        val l1 = near(0, n / 2); val l2 = near(n / 2, n)
+        val drift = l2 - l1
+        Log.i("YMUC", "automix: sync lag ${"%.0f".format(lag)} ms corr ${"%.2f".format(cs[k])} peak ${"%.1f".format(z)}σ, halves ${"%.0f".format(l1)}/${"%.0f".format(l2)} ms")
+        return Sync(lag, drift / ((b - a) / 2), abs(drift), z)
     }
 
     /** The spare deck takes the queue and waits on the next track's cue point, silent. */
@@ -331,8 +433,9 @@ class Mixer(
         s.repeatMode = p.repeatMode
         s.setMediaItems(items, pl.nextIndex, pl.nextStart)
         s.volume = 0f
-        b.fx.rest()
-        if (pl.kind == Transition.AUTOMIX) b.fx.lowDb = -26f
+        b.fx.restAll()
+        b.fx.trimDb = pl.trimIn
+        if (pl.style == Style.BLEND) { b.fx.low = 0f; b.fx.mid = 0f; b.fx.high = 0f }
         s.playbackParameters = PlaybackParameters(pl.speeds(pl.inAt).second)
         s.playWhenReady = false
         s.prepare()
@@ -343,7 +446,7 @@ class Mixer(
         if (!armed) return
         armed = false
         b.player.stop(); b.player.clearMediaItems()
-        b.fx.rest(); b.player.volume = 1f
+        b.fx.restAll(); b.player.volume = 1f
         b.player.playbackParameters = PlaybackParameters.DEFAULT
     }
 
@@ -374,39 +477,36 @@ class Mixer(
                 out.volume = cos(k * PI.toFloat() / 2)
                 inn.volume = sin(k * PI.toFloat() / 2)
             }
-            Style.BLEND -> if (!swapped) {
-                // The intro comes up fast under the playing track, without its bass.
-                val lead = ((pos - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
-                inn.volume = 0.9f * kotlin.math.sqrt((lead / 0.25f).coerceAtMost(1f))
-                i.lowDb = -26f
-            } else {
-                // The basses change places on the downbeat; the old track is filtered out and fades.
-                val t = ((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f)
-                i.lowDb = 0f; inn.volume = 1f
-                o.lowDb = -26f
-                o.highPassHz = 40f * Math.pow(1500.0 / 40.0, t.toDouble()).toFloat()
-                out.volume = cos(t * PI.toFloat() / 2)
+            Style.BLEND -> {
+                // An isolator blend over the whole overlap: the next track's highs come in first (and this one's go),
+                // then the mids, and on the swap the basses change places; then what is left of this track fades.
+                val len = (pl.end - pl.start).coerceAtLeast(1).toFloat()
+                val hx = (pos - pl.start) / (0.3f * len)
+                val mx = (pos - pl.midFrom).toFloat() / (pl.midTo - pl.midFrom).coerceAtLeast(1)
+                i.high = up(hx); o.high = down(hx)
+                i.mid = up(mx); o.mid = down(mx)
+                i.low = if (swapped) 1f else 0f; o.low = if (swapped) 0f else 1f
+                inn.volume = if (pos >= pl.inAt) 1f else 0f
+                out.volume = if (!swapped) 1f else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
+                // This track is turned down over the first bars when the next one could not be turned up enough.
+                o.trimDb = pl.trimOut * ((pos - pl.start) / (16 * pl.beatMs).toFloat()).coerceIn(0f, 1f)
+                // The build: over the 2 bars before the swap a filter takes this track's bass and body away, then thins
+                // it further while it fades.
+                val build = ((pos - (pl.swap - 8 * pl.beatMs)) / (8 * pl.beatMs)).toFloat()
+                val after = ((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f)
+                o.highPassHz = when { build <= 0f -> 0f; !swapped -> 40f * Math.pow(10.0, build.toDouble()).toFloat(); else -> 400f * Math.pow(3.0, after.toDouble()).toFloat() }
             }
-            Style.ECHO -> {
-                val lastBar = pl.swap - (4 * pl.beatMs).toLong()
-                if (!swapped) {
-                    if (pl.inAt < lastBar) {
-                        val lead = ((pos - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
-                        inn.volume = 0.85f * kotlin.math.sqrt((lead / 0.25f).coerceAtMost(1f))
-                        i.lowDb = -26f
-                    } else inn.volume = 0f
-                    if (pos >= lastBar) {
-                        // The last bar: the filter sweeps up; the last beat goes into the echo.
-                        val t = ((pos - lastBar).toFloat() / (pl.swap - lastBar).coerceAtLeast(1)).coerceIn(0f, 1f)
-                        o.highPassHz = 30f * Math.pow(800.0 / 30.0, t.toDouble()).toFloat()
-                        o.echoMs = pl.beatMs.toFloat().coerceIn(150f, 1200f)
-                        o.echoSend = if (t >= 0.75f) 1f else 0f
-                    }
-                } else {
-                    // The drop: the next track in full; of the old one only its echo, without bass, dies away.
-                    i.lowDb = 0f; inn.volume = 1f
-                    o.dry = 0f; o.echoSend = 0f; o.lowDb = -26f
-                }
+            Style.DJ -> {
+                // This track: the filter sweeps up over its last 4 bars, an echo of a beat takes the last one; on the
+                // cut its sound stops and the echo rings out as it fades. The next track comes in on the cut, whole.
+                val f = ((pos - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
+                var e = pl.beatMs; while (e > 1200) e /= 2; while (e < 300) e *= 2
+                o.echoMs = e.toFloat()
+                val last = ((f - 0.75f) / 0.25f).coerceIn(0f, 1f)
+                if (!swapped) { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
+                else { o.highPassHz = 1200f; o.echoSend = 0f; o.dry = 0f }
+                inn.volume = if (swapped) 1f else 0f
+                out.volume = if (!swapped) 1f else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
             }
         }
         // The tempo glides to the next track's, both decks together; the next track's beats are held on this one's.
@@ -441,6 +541,7 @@ class Mixer(
         plan = null
         if (pl != null) syncQueue(old.player, new.player, pl.nextIndex)
         new.player.volume = 1f; new.fx.rest()
+        trimFrom = new.fx.trimDb; trimAt = if (trimFrom != 0f) SystemClock.elapsedRealtime() else 0L
         old.player.removeListener(listener); new.player.removeListener(spareListener)
         playerListeners.forEach { old.player.removeListener(it); new.player.addListener(it) }
         old.player.setAudioAttributes(attributes, false)
@@ -449,12 +550,52 @@ class Mixer(
         session.player = new.player
         new.player.addListener(listener); old.player.addListener(spareListener)
         old.player.stop(); old.player.clearMediaItems()
-        old.player.volume = 1f; old.fx.rest(); old.player.playbackParameters = PlaybackParameters.DEFAULT
+        old.player.volume = 1f; old.fx.restAll(); old.player.playbackParameters = PlaybackParameters.DEFAULT
         a = new; b = old
         rampFrom = new.player.playbackParameters.speed; rampAt = SystemClock.elapsedRealtime()
         // The screen keeps the finished mix for a moment, until it has caught up with the new player.
         holdUntil = SystemClock.elapsedRealtime() + 700
         Log.i("YMUC", "mix: handed over to ${new.player.currentMediaItem?.mediaId}, $speedSets speed changes")
+        afterMix("handed over")
+    }
+
+    /** After every mix: the playing deck is at full volume with its controls at rest, the other one stopped.
+     *  Logged twice (the state, and how loud the sound going out is), and put right if anything was left. */
+    private fun afterMix(why: String) {
+        for (delay in listOf(1000L, 4000L)) handler.postDelayed({
+            if (mixing) return@postDelayed
+            val p = a.player; val f = a.fx
+            Log.i("YMUC", "mix: after ($why, +${delay / 1000}s): volume ${p.volume} speed ${"%.3f".format(p.playbackParameters.speed)} " +
+                "fx ${if (f.atRest) "rest" else "bands ${f.low}/${f.mid}/${f.high} hp ${f.highPassHz} dry ${f.dry} echo ${f.echoSend}"} trim ${"%.1f".format(f.trimDb)} " +
+                "sound in ${"%.3f".format(f.inLevel)} out ${"%.3f".format(f.outLevel)} heard ${SystemClock.elapsedRealtime() - f.heardAt}ms ago, " +
+                "playing ${p.isPlaying} state ${p.playbackState} suppressed ${p.playbackSuppressionReason}, spare state ${b.player.playbackState} volume ${b.player.volume}")
+            guard()
+        }, delay)
+    }
+
+    private var silentSince = 0L
+    private var lastKick = 0L
+
+    /** Outside a mix nothing of it may stay on: the playing deck at full volume, its controls at rest. And if it plays
+     *  but no sound has gone through it for a while, its audio is started again where it is. */
+    private fun guard() {
+        val p = a.player; val f = a.fx
+        if (p.volume != 1f || !f.atRest) {
+            Log.w("YMUC", "mix: left over after a mix (volume ${p.volume}, fx rest ${f.atRest}) — reset")
+            p.volume = 1f; f.rest()
+        }
+        if (trimAt == 0L && f.trimDb != 0f) { Log.w("YMUC", "mix: level left at ${f.trimDb} dB — reset"); f.trimDb = 0f }
+        if (!armed && b.player.volume != 1f && b.player.playbackState == Player.STATE_IDLE) b.player.volume = 1f
+        val now = SystemClock.elapsedRealtime()
+        val stuck = p.isPlaying && (now - f.heardAt > 2500 || (f.inLevel > 0.02f && f.outLevel < 0.0005f))
+        if (!stuck) { silentSince = 0; return }
+        if (silentSince == 0L) { silentSince = now; return }
+        if (now - silentSince > 1500 && now - lastKick > 10_000) {
+            lastKick = now; silentSince = 0
+            Log.w("YMUC", "mix: playing without sound (heard ${now - f.heardAt}ms ago, in ${f.inLevel} out ${f.outLevel}) — restarting the audio")
+            f.rest(); p.volume = 1f
+            p.seekTo(p.currentPosition)
+        }
     }
 
     /** Things added to the queue during the mix are on the new deck too. */
@@ -473,11 +614,16 @@ class Mixer(
         Log.i("YMUC", "mix: stopped ($why)")
         mixing = false
         a.player.playbackParameters = PlaybackParameters.DEFAULT
-        a.player.volume = 1f; a.fx.rest()
+        a.player.volume = 1f; a.fx.restAll(); trimAt = 0
         disarm()
         plan = null
         publish(null)
+        afterMix("stopped: $why")
     }
+
+    /** Asymmetric equal-power curves: what comes in rises late, what goes stays up long. */
+    private fun up(t: Float) = Math.pow(sin(t.coerceIn(0f, 1f) * PI / 2), 1.3).toFloat()
+    private fun down(t: Float) = Math.pow(cos(t.coerceIn(0f, 1f) * PI / 2), 0.8).toFloat()
 
     private fun publish(m: Mix?) { if (SystemClock.elapsedRealtime() < holdUntil) return; if (app.transitions.mix.value != m) app.transitions.mix.value = m }
 }

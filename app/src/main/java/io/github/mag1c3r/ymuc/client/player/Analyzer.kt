@@ -16,6 +16,7 @@ import androidx.media3.datasource.DataSpec
 import io.github.mag1c3r.ymuc.client.App
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
@@ -47,9 +48,30 @@ class Features(
     val steady: Boolean = false,
     /** How loud the piece is before [bodyStartMs], dB against its loud parts (an intro of −10 dB or less is quiet). */
     val introDb: Double = 0.0,
+    /** A downbeat where an 8-bar phrase starts, ms on the track, and how clearly the music changes every 8 bars
+     *  there (0…1; below ~0.15 the phrase grid is a guess and only the bars are to be trusted). */
+    val phraseMs: Double = downbeatMs,
+    val phraseSure: Double = 0.0,
+    /** The loud parts' level, dB (for loudness when Yandex does not give it). */
+    val loudDb: Double = 0.0,
+    /** Onsets (kicks and hits) per hop of [hopMs] from [heardFromMs], for checking that two tracks' beats meet. */
+    val onset: FloatArray = FloatArray(0),
+    val hopMs: Double = 11.6,
 ) {
     val hasGrid get() = beatMs > 0
     private val barMs get() = beatMs * 4
+    private val phraseLen get() = beatMs * 32
+
+    /** The phrase start at or before [ms] (a few ms late counts). */
+    fun phraseAtOrBefore(ms: Double): Double = if (!hasGrid) ms else phraseMs + Math.floor((ms - phraseMs + 30) / phraseLen) * phraseLen
+    /** The downbeat at or before [ms]. */
+    fun barAtOrBefore(ms: Double): Double = if (!hasGrid) ms else downbeatMs + Math.floor((ms - downbeatMs + 30) / barMs) * barMs
+    /** [ms] falls on a phrase start (within half a beat), with the phrase grid trusted. */
+    fun onPhrase(ms: Double): Boolean = hasGrid && phraseSure >= 0.15 &&
+        abs(ms - (phraseMs + Math.round((ms - phraseMs) / phraseLen) * phraseLen)) < beatMs / 2
+    /** The onset strength at [ms] (0 outside what was heard). */
+    fun onsetAt(ms: Double): Float { val i = ((ms - heardFromMs) / hopMs).roundToInt(); return if (i in onset.indices) onset[i] else 0f }
+    val heardToMs get() = heardFromMs + onset.size * hopMs
 
     /** From [heardFromMs] on the track: the notes, 12 a second (see [Listen.chroma]). */
     var heardFromMs = 0L
@@ -290,6 +312,9 @@ object Analyzer {
             return (bestLag + d) to y1 / zero
         }
 
+        /** A time on the track, ms, as hops from the piece's start. */
+        private fun hopAt(ms: Double) = (ms - startMs) / hopMs
+
         fun features(ending: Boolean): Features {
             val count = all.size
             val fps = 1000.0 / hopMs
@@ -347,8 +372,34 @@ object Analyzer {
                 downMs = startMs + (bestPhase + bestBar * period) * hopMs
                 if (conf < 0.06) beatMs = 0.0
             }
+            // Phrases: music changes every 8 bars (a new verse, the drop, the outro). Of the 8 ways to lay an 8-bar grid
+            // on the bars, the one whose lines fall where the loudness and the bass change most.
+            var phraseMs = downMs; var phraseSure = 0.0
+            if (beatMs > 0) {
+                val barH = 4 * period
+                val d0 = hopAt(downMs).let { it - Math.floor(it / barH) * barH }
+                val nb = ((count - d0) / barH).toInt()
+                if (nb >= 12) {
+                    val e = DoubleArray(nb); val l = DoubleArray(nb)
+                    for (b in 0 until nb) {
+                        val a = (d0 + b * barH).roundToInt(); val z = min(count, (d0 + (b + 1) * barH).roundToInt())
+                        var sa = 0.0; var sl = 0.0; for (i in a until z) { sa += all[i]; sl += bass[i] }
+                        e[b] = 10 * log10(sa / max(1, z - a) + 1e-12); l[b] = 10 * log10(sl / max(1, z - a) + 1e-12)
+                    }
+                    val nov = DoubleArray(nb)
+                    for (b in 2 until nb - 1) nov[b] = abs((e[b] + e[b + 1]) - (e[b - 1] + e[b - 2])) / 2 + 0.5 * abs((l[b] + l[b + 1]) - (l[b - 1] + l[b - 2])) / 2
+                    val sums = DoubleArray(8); val ns = IntArray(8)
+                    for (b in 2 until nb - 1) { sums[b % 8] += nov[b]; ns[b % 8]++ }
+                    val avg = DoubleArray(8) { if (ns[it] > 0) sums[it] / ns[it] else 0.0 }
+                    val k = avg.indices.maxBy { avg[it] }
+                    val mean = avg.average()
+                    phraseSure = ((avg[k] - mean) / (mean + 1e-9)).coerceIn(0.0, 1.0)
+                    phraseMs = startMs + (d0 + k * barH) * hopMs
+                }
+            }
             fun ms(i: Int) = startMs + (i * hopMs).toLong()
-            return Features(beatMs, downMs, bpm, conf, ms(first), ms(bodyEnd), ms(bodyStart), steady && beatMs > 0, introDb)
+            return Features(beatMs, downMs, bpm, conf, ms(first), ms(bodyEnd), ms(bodyStart), steady && beatMs > 0, introDb,
+                phraseMs, phraseSure, ref, FloatArray(count) { onset[it].toFloat() }, hopMs)
         }
     }
 }
