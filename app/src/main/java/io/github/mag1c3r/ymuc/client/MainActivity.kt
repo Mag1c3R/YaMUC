@@ -106,6 +106,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.layout.layout
 import io.github.mag1c3r.ymuc.client.ui.Backdrop
 import io.github.mag1c3r.ymuc.client.ui.LocalBarInset
 import io.github.mag1c3r.ymuc.client.ui.backdropSource
@@ -255,9 +256,10 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
                         if (hasTrack) {
                             val side = (BAR + BAR_GAP) * p
                             val r = androidx.compose.ui.unit.lerp(22.dp, BAR / 2, p)
+                            card.compact = p > 0.5f; card.miniRadius = r
                             MiniPlayer(onOpen = { openPlayer() }, compact = p > 0.5f, radius = r,
                                 modifier = Modifier.offset(x = side).width(full - side * 2).height(androidx.compose.ui.unit.lerp(MINI_HEIGHT, BAR, p)).glass(backdrop, r),
-                                onBounds = { card.mini = it }, onCoverBounds = { card.miniCover = it })
+                                onBounds = { card.mini = it }, onCoverBounds = { card.miniCover = it }, hideContent = playerOpen || card.moving)
                         }
                     }
                 }
@@ -296,7 +298,8 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
             }
             }
         }
-        if ((playerOpen || card.moving) && now.track != null) PlayerCard(card, now.track?.coverUri) { onDrag ->
+        if ((playerOpen || card.moving) && now.track != null) PlayerCard(card, now.track?.coverUri,
+            mini = { MiniPlayer(onOpen = {}, compact = card.compact, radius = card.miniRadius, hideCover = card.hero, modifier = Modifier.fillMaxSize()) }) { onDrag ->
             FullPlayer(nav, onClose = { closePlayer() }, onDrag = onDrag, onDragStop = { v -> if (card.shouldClose(v)) closePlayer() else scope.launch { card.settle() } },
                 hideCover = card.hero, onCoverFrame = { card.cover = it })
         }
@@ -489,6 +492,10 @@ private class PlayerCardState(initial: Float) {
     val drag = Animatable(0f)
     var mini = androidx.compose.ui.geometry.Rect.Zero
     var miniCover = androidx.compose.ui.geometry.Rect.Zero
+    var compact = false
+    var miniRadius = 22.dp
+    /** The mini cover, only while it is inside the mini player: a stale one sent the flying cover off to the top. */
+    val landing get() = miniCover.takeIf { !it.isEmpty && mini.inflate(24f).contains(it.center) }
     /** The big cover in the player's coordinates; null while the lyrics are open. */
     var cover by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
     var hero by mutableStateOf(false)
@@ -504,16 +511,17 @@ private class PlayerCardState(initial: Float) {
         while (cover == null && n++ < 20) androidx.compose.runtime.withFrameNanos { }
         repeat(2) { androidx.compose.runtime.withFrameNanos { } }
         if (g != gen) return
-        hero = cover != null && !miniCover.isEmpty
-        progress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 224f))
+        hero = cover != null && landing != null
+        // As on iPhone: a quick grow (about a third of a second) without a bounce.
+        progress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 305f))
         if (g == gen) { hero = false; moving = false }
     }
 
     suspend fun close() = kotlinx.coroutines.coroutineScope {
         val g = ++gen; moving = true
-        hero = cover != null && !miniCover.isEmpty
-        launch { drag.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 247f)) }
-        progress.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 247f))
+        hero = cover != null && landing != null
+        launch { drag.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 340f)) }
+        progress.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 340f))
         if (g == gen) { hero = false; moving = false; cover = null }
     }
 
@@ -527,7 +535,8 @@ private class PlayerCardState(initial: Float) {
  * stay underneath the whole time, so nothing pops in when it closes.
  */
 @Composable
-private fun PlayerCard(card: PlayerCardState, coverUri: String?, content: @Composable (onDrag: (Float) -> Unit) -> Unit) {
+private fun PlayerCard(card: PlayerCardState, coverUri: String?, mini: @Composable () -> Unit,
+                       content: @Composable (onDrag: (Float) -> Unit) -> Unit) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val d = androidx.compose.ui.platform.LocalDensity.current
@@ -541,7 +550,8 @@ private fun PlayerCard(card: PlayerCardState, coverUri: String?, content: @Compo
         }
         fun radius(): Float {
             val p = card.progress.value
-            return if (p >= 1f && card.drag.value == 0f) 0f else androidx.compose.ui.util.lerp(22f, 28f, p) * d.density
+            // From the mini player's own corner (a capsule when the bar is folded) to the screen's.
+            return if (p >= 1f && card.drag.value == 0f) 0f else androidx.compose.ui.util.lerp(card.miniRadius.value, 28f, p) * d.density
         }
         // Dims what is behind as the card grows.
         Box(Modifier.fillMaxSize().drawBehind {
@@ -564,6 +574,14 @@ private fun PlayerCard(card: PlayerCardState, coverUri: String?, content: @Compo
             }) {
                 content { dy -> scope.launch { card.drag.snapTo((card.drag.value + dy).coerceAtLeast(0f)) } }
             }
+            // The mini row rides on the top of the card, as wide as it, and fades as the card grows; shrinking,
+            // it comes back and lands exactly on the mini player, whose own row is hidden meanwhile.
+            val miniShown by remember { androidx.compose.runtime.derivedStateOf { card.progress.value < 0.5f } }
+            if (miniShown && !card.mini.isEmpty) Box(Modifier.layout { m, c ->
+                    val r = frame()
+                    val pl = m.measure(androidx.compose.ui.unit.Constraints.fixed(r.width.toInt().coerceAtLeast(1), card.mini.height.toInt().coerceAtLeast(1)))
+                    layout(c.maxWidth, c.maxHeight) { pl.place(r.left.toInt(), r.top.toInt()) }
+                }.graphicsLayer { alpha = (1f - card.progress.value / 0.35f).coerceIn(0f, 1f) }) { mini() }
         }
         // The cover flying between the mini player and the full player.
         // Composed as soon as the player is, so it is ready the moment it has to fly; visible only in flight.
@@ -573,8 +591,9 @@ private fun PlayerCard(card: PlayerCardState, coverUri: String?, content: @Compo
             Box(Modifier.size(tw, th).graphicsLayer {
                 val r = frame(); val p = card.progress.value
                 val to = target.translate(r.left, r.top)
-                alpha = if (card.hero && !card.miniCover.isEmpty) 1f else 0f
-                val now = androidx.compose.ui.geometry.lerp(if (card.miniCover.isEmpty) to else card.miniCover, to, p)
+                val from = card.landing
+                alpha = if (card.hero && from != null) 1f else 0f
+                val now = androidx.compose.ui.geometry.lerp(from ?: to, to, p)
                 transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
                 translationX = now.left; translationY = now.top
                 scaleX = now.width / target.width; scaleY = now.height / target.height

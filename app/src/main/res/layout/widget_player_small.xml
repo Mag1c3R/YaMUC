@@ -16,18 +16,71 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@drawable/widget_scrim" />
-    <LinearLayout
+    <RelativeLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:orientation="vertical"
-        android:padding="10dp">
-        <FrameLayout
+        android:padding="8dp">
+        <!-- The buttons keep to the bottom and the text sits above them: on a widget made shorter than the layout,
+             the top of the text goes out of view instead of the play button. -->
+        <LinearLayout
+            android:id="@+id/w_controls"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_height="48dp"
+            android:layout_alignParentBottom="true"
+            android:orientation="horizontal">
+        <FrameLayout
+            android:id="@+id/w_prev_cell"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_cell_bg"
+            android:contentDescription="Предыдущий">
+            <ImageView
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_gravity="center"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_w_prev" />
+        </FrameLayout>
+        <FrameLayout
+            android:id="@+id/w_play_cell"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:background="@drawable/widget_cell_bg"
+            android:contentDescription="Играть или пауза">
+            <!-- The cell is as wide as the circle: a share of a narrow widget was narrower than it and cut it. -->
+            <ImageView
+                android:id="@+id/w_play"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:layout_gravity="center"
+                android:background="@drawable/widget_play_bg"
+                android:contentDescription="@null"
+                android:padding="11dp"
+                android:src="@drawable/ic_w_play" />
+        </FrameLayout>
+        <FrameLayout
+            android:id="@+id/w_next_cell"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_cell_bg"
+            android:contentDescription="Следующий">
+            <ImageView
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_gravity="center"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_w_next" />
+        </FrameLayout>
+        </LinearLayout>
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_above="@id/w_controls"
+            android:layout_marginBottom="2dp"
             android:orientation="vertical"
             android:paddingStart="4dp"
             android:paddingEnd="4dp">
@@ -51,56 +104,5 @@
                 android:textColor="#B3FFFFFF"
                 android:textSize="12sp" />
         </LinearLayout>
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal">
-        <FrameLayout
-            android:id="@+id/w_prev_cell"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:background="@drawable/widget_cell_bg"
-            android:contentDescription="Предыдущий">
-            <ImageView
-                android:layout_width="28dp"
-                android:layout_height="28dp"
-                android:layout_gravity="center"
-                android:contentDescription="@null"
-                android:src="@drawable/ic_w_prev" />
-        </FrameLayout>
-        <FrameLayout
-            android:id="@+id/w_play_cell"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1.2"
-            android:background="@drawable/widget_cell_bg"
-            android:contentDescription="Играть или пауза">
-            <ImageView
-                android:id="@+id/w_play"
-                android:layout_width="50dp"
-                android:layout_height="50dp"
-                android:layout_gravity="center"
-                android:background="@drawable/widget_play_bg"
-                android:contentDescription="@null"
-                android:padding="13dp"
-                android:src="@drawable/ic_w_play" />
-        </FrameLayout>
-        <FrameLayout
-            android:id="@+id/w_next_cell"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:background="@drawable/widget_cell_bg"
-            android:contentDescription="Следующий">
-            <ImageView
-                android:layout_width="28dp"
-                android:layout_height="28dp"
-                android:layout_gravity="center"
-                android:contentDescription="@null"
-                android:src="@drawable/ic_w_next" />
-        </FrameLayout>
-        </LinearLayout>
-    </LinearLayout>
+    </RelativeLayout>
 </FrameLayout>

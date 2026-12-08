@@ -34,12 +34,13 @@ object Voice {
         return interpreter
     }
 
-    /** How sure the classifier is, each second, that a voice is heard (0…1); empty when it can't run. */
+    /** How sure the classifier is, each second, that a voice is heard (0…1). Null when it can't run (too short, no
+     *  model, an error): then nothing is known about the voice, which is not the same as no voice. */
     @Synchronized
-    fun voice(context: Context, x: FloatArray, count: Int, rate: Int): FloatArray {
+    fun voice(context: Context, x: FloatArray, count: Int, rate: Int): FloatArray? {
         val seconds = count / rate
-        if (seconds < 2) return FloatArray(0)
-        val net = interpreter(context) ?: return FloatArray(0)
+        if (seconds < 2) return null
+        val net = interpreter(context) ?: return null
         return runCatching {
             val y = resample(x, count, rate)
             val win = net.getInputTensor(0).shape().last()
@@ -63,7 +64,7 @@ object Voice {
                 for (k in max(0, s - 1)..min(seconds - 1, s + 1)) { sum += raw[k]; n++ }
                 min(1f, sum / n / (2 * VOICED))
             }
-        }.onFailure { Log.w("YMUC", "voice: $it") }.getOrDefault(FloatArray(0))
+        }.onFailure { Log.w("YMUC", "voice: $it") }.getOrNull()
     }
 
     /** To 16 kHz: a windowed-sinc low-pass below the new Nyquist, then linear steps. */

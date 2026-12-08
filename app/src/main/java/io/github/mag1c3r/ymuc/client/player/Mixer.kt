@@ -356,6 +356,7 @@ class Mixer(
         // [inTime] maps this track's time to the next one's.
         fun duckWindow(a: Double, b: Double, inTime: (Double) -> Double): Pair<Double, Double>? {
             val o = out ?: return null; val i = inn ?: return null
+            if (!o.voiceKnown || !i.voiceKnown) return null
             var from: Double? = null; var to = 0.0; var p = a
             while (p < b) { if (o.voiced(p) && i.voiced(inTime(p))) { if (from == null) from = p; to = minOf(b, p + 1000) }; p += 500.0 }
             if (from == null || to - from < 1000) return null
@@ -406,6 +407,9 @@ class Mixer(
         fun fallback(why: String, best: Double? = null): Plan {
             val o = out
             if (o == null || !o.hasGrid) return fade(why)
+            // Without the next track's analysis its entry (a downbeat, the drop, the silence before its first sound)
+            // is not known: a cut would land on a guess. It fades.
+            if (inn == null) return fade("next track not analysed; $why")
             // A cut counts bars of four beats: a waltz (on either side) fades instead.
             if (o.meter != 4 || (inn?.meter ?: 4) != 4) return fade("time signature ${o.meter}/4 and ${inn?.meter ?: 4}/4; $why")
             if (cls <= GenreClass.ROCK) return fade("${cls.log} music is not cut; $why")
@@ -415,12 +419,12 @@ class Mixer(
             val unit = if (sure) 8 * bar else 4 * bar
             val x0 = if (sure) o.phraseAtOrBefore(outEnd.toDouble()) else o.barAtOrBefore(outEnd.toDouble())
             // Not in the middle of a sung line: up to two phrases earlier while a voice runs over the cut, else the
-            // nearest bar before it where the voice rests.
+            // nearest bar before it where the voice rests. The voice not known: the last phrase start, as it is.
             var x = x0; var shift = 0
             val tries = (0..2).map { x0 - it * unit } + (1..15).map { x0 - it * bar }.filter { b -> (0..2).none { abs(b - (x0 - it * unit)) < 1 } }
             for ((k, c) in tries.withIndex()) {
                 if (c - 4 * bar < earliest) continue
-                if (!o.voiced(c - 600) && !o.voiced(c + 300)) { x = c; shift = k; break }
+                if (!o.voiceKnown || (!o.voiced(c - 600) && !o.voiced(c + 300))) { x = c; shift = k; break }
             }
             if (x - 4 * bar < earliest) return fade(why)
             val end = minOf(x + 2 * bar, duration - 300.0)
@@ -435,7 +439,7 @@ class Mixer(
                 else -> i.barAtOrAfter(i.firstSoundMs.toDouble())
             }
             Log.i("YMUC", "automix plan: $current→$next DJ cut ${x.toLong()} (filter from ${(x - 4 * bar).toLong()}, ${fx.log} out to ${end.toLong()}) " +
-                "phrase ${o.onPhrase(x)}, try $shift, voice at cut ${o.voiced(x - 600) || o.voiced(x + 300)}; next from ${nextStart.toLong()} " +
+                "phrase ${o.onPhrase(x)}, try $shift, voice at cut ${if (o.voiceKnown) "${o.voiced(x - 600) || o.voiced(x + 300)}" else "unknown"}; next from ${nextStart.toLong()} " +
                 "(${if (drop) "its drop" else "first downbeat"}), trim in ${"%.1f".format(trimIn)} dB; $genreNote — $why${best?.let { " (best blend ${"%.2f".format(it)})" } ?: ""}")
             return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, (x - 4 * bar).toLong(), x.toLong(), end.toLong(), nextStart.toLong(),
                 x.toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn, fx = fx)
@@ -460,15 +464,11 @@ class Mixer(
         val nbar = 4 * i.beatMs
         // The swap (the basses change places) goes on the last phrase start before the end of the music.
         val swap0 = if (o.phraseSure >= 0.15) o.phraseAtOrBefore(outEnd.toDouble()) else o.barAtOrBefore(outEnd.toDouble())
-        // How steadily both beats hold where they would overlap: a shaky one gets the shortest blend, an unsteady one
-        // none (the beats would drift apart).
-        val fits = listOf(o.beatFit(swap0 - 32 * bar, swap0), i.beatFit(drop, drop + 32 * nbar))
-        val fit = fits.filterNotNull().minOrNull()
-        val fitNote = "beat fit ${fits.joinToString("/") { f -> f?.let { "%.2f".format(it) } ?: "-" }}"
-        if (fit != null && fit < 0.45) return fallback("unsteady beat ($fitNote)")
-        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only, as a shaky beat.
+        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only.
         val shortGenre = genreFit < 0.7
-        val leads = if ((fit ?: 1.0) < 0.65 || shortGenre) listOf(cls.leads.last()) else cls.leads
+        val leads = if (shortGenre) listOf(cls.leads.last()) else cls.leads
+        // Both voices listened for: else the voice rules give nothing (neither a bonus nor a penalty).
+        val voiceKnown = o.voiceKnown && i.voiceKnown
 
         // Where the basses may swap: the last phrase start before the end of the music (or up to two phrases
         // earlier), and the last section change if it is elsewhere.
@@ -483,11 +483,13 @@ class Mixer(
         for (a in listOf(drop, drop + 8 * nbar, drop - 8 * nbar)) if (a >= first && anchors.none { abs(it.at - a) < 50 }) anchors += Anchor(a, false)
 
         class Cand(val shift: Int, val lead: Int, val start: Double, val swap: Double, val end: Double, var nextStart: Double, val hardMid: Boolean,
-                   val midFrom: Double, val midTo: Double, var rate: Double, val score: Double, val parts: String, val where: String)
+                   val midFrom: Double, val midTo: Double, var rate: Double, val score: Double, val parts: String, val where: String, val fit: String)
         val cands = ArrayList<Cand>()
         // Bars cut short: a lead over a stretch where this track's beat drops out (a break, a wandering tempo) is not
         // taken; only the shorter ones after it, if any.
         val skipped = ArrayList<String>()
+        // Beats that do not hold over the mix itself (see below).
+        val unsteady = ArrayList<String>()
         for (sw in swaps) for (lead in leads) {
             val swap = sw.at; val shift = sw.shift
             val start = swap - lead * bar
@@ -503,13 +505,29 @@ class Mixer(
                 if (nextStart < 0) nextStart += Math.ceil(-nextStart / nbar) * nbar
                 val landed = nextStart + (swap - start) * ratio0
                 fun inTime(p: Double) = nextStart + (p - start) * ratio0
+                // How steadily the beats hold where both are heard: this track from the mix start to its end, the next
+                // one over the same stretch on its own time. Unsteady (under 0.45, the beats would drift apart): not
+                // taken; shaky (under 0.65): only the shortest lead. Not measurable: no limit.
+                val fo = o.beatFit(start, end); val fi = i.beatFit(inTime(start), inTime(end))
+                val fitText = listOf(fo, fi).joinToString("/") { f -> f?.let { "%.2f".format(it) } ?: "-" }
+                val f = listOfNotNull(fo, fi).minOrNull()
+                if (f != null && (f < 0.45 || (f < 0.65 && lead != cls.leads.last()))) {
+                    unsteady += "$lead bars to ${swap.toLong()} ($fitText)"
+                    // O1, for the log only: what the split measures say where beatFit turned the plan down.
+                    if (unsteady.size <= 4) {
+                        val so = o.gridStats(start, end); val si = i.gridStats(inTime(start), inTime(end))
+                        Log.i("YMUC", "automix O1: $lead bars to ${swap.toLong()} turned down by beat fit $fitText (${if (f < 0.45) "reject" else "short only"}); " +
+                            "O1 would: ${o1Verdict(so, si)}; out ${o1Note(so)}; in ${o1Note(si)}")
+                    }
+                    continue
+                }
                 for (hard in listOf(false, true)) {
                     val m = o.barAtOrBefore(start + len / 2 + bar / 2)
                     val midFrom = if (hard) m - beat / 2 else start + 0.35 * len
                     val midTo = if (hard) m + beat / 2 else start + 0.65 * len
-                    // Tempo: how far it rides, and whether both beats were steady.
+                    // Tempo: how far it rides. (How steady the beats are is the beat fit's alone, above.)
                     val tq = 1 - abs(ln(ratio0)) / ln(1 + MAX_STRETCH)
-                    val t = (0.5 + 0.5 * tq) * (if (o.steady && i.steady) 1.0 else 0.6)
+                    val t = 0.5 + 0.5 * tq
                     // Keys: only where both tracks' notes are heard together. A clean mid swap keeps them apart.
                     // Keys that do not go together count for nothing where one of the two has hardly any notes
                     // (drums, a spoken part): there is no clash to hear.
@@ -521,7 +539,7 @@ class Mixer(
                     var v = 0.0; var p = midFrom
                     if (!hard) while (p < midTo) { if (o.voiced(p) && i.voiced(inTime(p))) v += 0.5; p += 500.0 }
                     else { p = m - 1000; while (p < m + 1000) { if (o.voiced(p)) v += 0.25; if (i.voiced(inTime(p))) v += 0.25; p += 500.0 } }
-                    val vs = 1 - minOf(1.0, v / 3)
+                    val vs = if (voiceKnown) 1 - minOf(1.0, v / 3) else 0.75
                     // Phrases: the swap on this track's phrase (or section) and the next one landing on its own.
                     val ph = 0.5 * (if (sw.section || o.onPhrase(swap)) 1.0 else 0.5) + 0.5 * (if (anchor.section || i.onPhrase(landed)) 1.0 else 0.5)
                     val bars = (end - start) / bar
@@ -533,61 +551,69 @@ class Mixer(
                     val trend = if (la != null && lb != null) la - lb else 0.0
                     val tr = 0.04 * (-trend / 6).coerceIn(-1.0, 1.0)
                     // A voice leading in: the next track sings while its mids are still down (only a hiss of it is heard
-                    // over this one): up to −0.08 for 4 s of it.
+                    // over this one): up to −0.08 for 4 s of it. It ends where `voices` starts counting (the mids'
+                    // crossfade, or a second before a cut on a beat), so no second counts twice.
                     var lv = 0.0
-                    run { var q = start; val upAt = if (hard) m - beat / 2 else midFrom; while (q < upAt) { if (i.voiced(inTime(q))) lv += 0.5; q += 500.0 } }
+                    if (voiceKnown) { var q = start; val upAt = if (hard) m - 1000 else midFrom; while (q < upAt) { if (i.voiced(inTime(q))) lv += 0.5; q += 500.0 } }
                     val leadPen = 0.08 * minOf(1.0, lv / 4)
-                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * shift + tr - leadPen
+                    // The score: the base (0.20…1.00) and then every adjustment once (−0.20…+0.10), 0.00…1.10 in all.
+                    val base = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov
+                    val score = base + sec - 0.04 * shift + tr - leadPen
                     cands += Cand(shift, lead, start, swap, end, nextStart, hard, midFrom, midTo, ratio0, score,
                         "tempo ${"%.2f".format(t)} keys ${"%.2f".format(hs)}${h?.let { "(${"%.2f".format(it)})" } ?: "(-)"} voices ${"%.2f".format(vs)}(${v}s) " +
                         "phrase ${"%.2f".format(ph)} overlap ${"%.2f".format(ov)} sections ${"%.2f".format(sec)} trend ${"%+.1f".format(trend)}dB(${"%+.2f".format(tr)}) " +
                         "lead voice ${lv}s(-${"%.2f".format(leadPen)})",
-                        "${if (sw.section) "section" else "phrase"} swap, next on ${if (anchor.section) "its first section" else if (abs(anchor.at - drop) < 50) "its drop" else "a phrase by its drop"}")
+                        "${if (sw.section) "section" else "phrase"} swap, next on ${if (anchor.section) "its first section" else if (abs(anchor.at - drop) < 50) "its drop" else "a phrase by its drop"}",
+                        fitText)
                 }
             }
         }
         val skipNote = if (skipped.isEmpty()) "" else "; skipped beats cut: " + skipped.joinToString(", ")
-        if (cands.isEmpty()) return fallback("no room for ${leads.last()} bars$skipNote")
-        cands.sortByDescending { it.score }
-        // Beats checked: the onsets of both, laid on each other. Confirmed, any offset and slow drift are put right and
-        // the drift must stay within 25 ms; too faint to tell (rap, vocals over little drums), the plan loses 0.10.
-        // Of the plans that pass, one within 0.06 of the best is taken by a draw weighted to the better ones, fixed by
-        // the pair of tracks: the same two tracks always mix the same way (as on iOS), others not always alike.
-        class Ok(val c: Cand, val score: Double, val note: String, val sure: Boolean)
+        val unsteadyNote = if (unsteady.isEmpty()) "" else "; unsteady beat: " + unsteady.take(4).joinToString(", ") + (if (unsteady.size > 4) " and ${unsteady.size - 4} more" else "")
+        val topAll = cands.maxOfOrNull { it.score }
+            ?: return fallback(if (unsteady.isEmpty()) "no room for ${leads.last()} bars$skipNote" else "unsteady beat$unsteadyNote$skipNote")
+        // The threshold, once, on the final scores: 0.55 and within 0.06 of the best; the 8 best of those go on.
+        val passed = cands.filter { it.score >= CONFIDENCE_MIN && it.score >= topAll - 0.06 }.sortedByDescending { it.score }.take(8)
+        if (passed.isEmpty()) return fallback("low score", topAll)
+        // Beats checked: the onsets of both, laid on each other. This never changes a score. Confirmed: any offset and
+        // slow drift are put right, a drift over 25 ms rules the plan out. Too faint to tell (rap, vocals over little
+        // drums): not checked, which says nothing against the beat; such plans only come after checked ones.
+        class Ok(val c: Cand, val note: String, val sure: Boolean)
         val ok = ArrayList<Ok>()
-        for (c in cands.take(8)) {
-            if (c.score < CONFIDENCE_MIN) break
-            val top = ok.maxOfOrNull { it.score }
-            if (top != null && c.score < top - 0.06) break
+        // O1, for the log only: the split measures over a plan's overlap, both tracks, next to its beat fit and how its
+        // beats were checked.
+        fun o1Log(c: Cand, what: String) {
+            val so = o.gridStats(c.start, c.end); val si = i.gridStats(c.nextStart, c.nextStart + (c.end - c.start) * c.rate)
+            Log.i("YMUC", "automix O1: $what ${c.lead} bars to ${c.swap.toLong()} score ${"%.2f".format(c.score)}, beat fit ${c.fit}; " +
+                "O1 would: ${o1Verdict(so, si)}; out ${o1Note(so)}; in ${o1Note(si)}")
+        }
+        for (c in passed) {
             val s = sync(o, i, c.start, c.swap, c.nextStart, c.rate, beat)
-            if (!s.sure) {
-                val sc = c.score - 0.10
-                Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} beats unconfirmed (peak ${"%.1f".format(s.z)}σ), counts as ${"%.2f".format(sc)}")
-                if (sc >= CONFIDENCE_MIN) ok += Ok(c, sc, "beats unconfirmed (peak ${"%.1f".format(s.z)}σ), score ${"%.2f".format(sc)}", false)
-                continue
-            }
+            o1Log(c, if (!s.sure) "not checked" else if (s.drift > 25) "drift ${"%.0f".format(s.drift)} ms" else "confirmed, drift ${"%.0f".format(s.drift)} ms")
+            if (!s.sure) { ok += Ok(c, "beats not checked (peak ${"%.1f".format(s.z)}σ)", false); continue }
             if (s.drift > 25) { Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} rejected, beats drift ${"%.0f".format(s.drift)} ms"); continue }
             val r = c.rate * (1 + s.slope)
             if (abs(ln(r)) > ln(1 + MAX_STRETCH)) continue
             c.rate = r; c.nextStart += s.offset * r
-            ok += Ok(c, c.score, "beats confirmed (peak ${"%.1f".format(s.z)}σ): offset ${"%.0f".format(s.offset)} ms, drift ${"%.0f".format(s.drift)} ms fixed", true)
+            ok += Ok(c, "beats confirmed (peak ${"%.1f".format(s.z)}σ): offset ${"%.0f".format(s.offset)} ms, drift ${"%.0f".format(s.drift)} ms fixed", true)
         }
-        if (ok.isEmpty()) return fallback(if (cands[0].score < CONFIDENCE_MIN) "low score" else "beats do not meet", cands[0].score)
+        if (ok.isEmpty()) return fallback("beats do not meet", topAll)
         // As Apple's planner: beatmatched plans first (beats confirmed), if there are any; a draw only among plans
         // scored well enough (below 0.75 the best one is taken); and the draw goes over the plans laid out by their
         // shape (longest first, then the latest swap), not by their scores, so that the two apps, whose scores differ
         // a little, still draw the same shape for the same pair (as on iOS).
         val sure = ok.any { it.sure }
         val preferred = ok.filter { it.sure == sure }
-        val top = preferred.maxOf { it.score }
-        var pool = preferred.filter { it.score >= top - 0.06 }
+        val top = preferred.maxOf { it.c.score }
+        var pool = preferred.filter { it.c.score >= top - 0.06 }
         val drawn = top >= 0.75 && pool.size > 1
         pool = if (drawn) pool.sortedWith(compareByDescending<Ok> { it.c.lead }.thenBy { it.c.shift }.thenByDescending { it.c.swap }.thenByDescending { if (it.c.hardMid) 0 else 1 })
-               else pool.sortedByDescending { it.score }
-        val weights = pool.map { kotlin.math.exp((it.score - top) / 0.03) }
+               else pool.sortedByDescending { it.c.score }
+        val weights = pool.map { kotlin.math.exp((it.c.score - top) / 0.03) }
         var u = if (drawn) seed(current, next, "pick") * weights.sum() else 0.0; var k = 0
         while (k < pool.size - 1 && u >= weights[k]) { u -= weights[k]; k++ }
-        val c = pool[k].c; val best = pool[k].score; val syncNote = pool[k].note
+        val c = pool[k].c; val best = c.score; val syncNote = pool[k].note
+        o1Log(c, "chosen $current→$next (${if (sure) "confirmed" else "not checked"})")
         // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
         // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
         val duck = if (c.hardMid) null else duckWindow(c.midFrom, c.midTo) { c.nextStart + (it - c.start) * c.rate }
@@ -596,8 +622,8 @@ class Mixer(
         Log.i("YMUC", "automix plan: $current→$next BLEND mix ${c.start.toLong()}-${c.end.toLong()} overlap ${"%.1f".format(overlapS)} s " +
             "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier; ${c.where}) " +
             "mids ${if (c.hardMid) "cut on a beat" else "crossfade"} next from ${c.nextStart.toLong()} ratio ${"%.3f".format(c.rate)} " +
-            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; $fitNote; $genreNote${if (shortGenre) ", shorter blend" else ""}; " +
-            "$meterNote; style ${flavor.log}, echo ${echo(beat).toLong()} ms, voice duck ${duckNote(duck)}$skipNote")
+            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; beat fit ${c.fit}; $genreNote${if (shortGenre) ", shorter blend" else ""}; " +
+            "$meterNote; style ${flavor.log}, echo ${echo(beat).toLong()} ms, voice duck ${duckNote(duck)}${if (voiceKnown) "" else " (voice unknown)"}$skipNote$unsteadyNote")
         return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, c.start.toLong(), c.swap.toLong(), c.end.toLong(), c.nextStart.toLong(),
             c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut,
             flavor = flavor, echoMs = echo(beat), duckFrom = duck?.first?.toLong() ?: 0, duckTo = duck?.second?.toLong() ?: 0)

@@ -253,7 +253,9 @@ private fun PlayPauseIcon(playing: Boolean, tint: Color, size: Dp) {
 
 @Composable
 fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {}, onCoverBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
-               compact: Boolean = false, radius: androidx.compose.ui.unit.Dp = 22.dp) {
+               compact: Boolean = false, radius: androidx.compose.ui.unit.Dp = 22.dp,
+               // The full player's card shows its own copy of the row while it grows out of here and lands back.
+               hideContent: Boolean = false, hideCover: Boolean = false) {
     val app = App.instance
     val now by app.player.state.collectAsState()
     var shown by remember { mutableStateOf<Track?>(null) }
@@ -270,7 +272,8 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
         var offset by remember { mutableFloatStateOf(0f) }
         val progress by animateFloatAsState(if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f, tween(250), label = "mini-progress")
         // Compact: between the current tab and search in the folded bar, with play only.
-        Column(modifier.fillMaxWidth().onGloballyPositioned { onBounds(it.boundsInRoot()) }.clip(RoundedCornerShape(radius)).clickable(onClick = onOpen),
+        Column(modifier.fillMaxWidth().onGloballyPositioned { onBounds(it.boundsInRoot()) }.clip(RoundedCornerShape(radius)).clickable(onClick = onOpen)
+                .graphicsLayer { alpha = if (hideContent) 0f else 1f },
             verticalArrangement = Arrangement.Center) {
             if (!compact) LinearProgressIndicator(progress = { progress }, color = Accent, trackColor = Color(0xFF2A2A2A), drawStopIndicator = {}, gapSize = 0.dp,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(2.dp))
@@ -293,7 +296,8 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
                     AnimatedContent(track, transitionSpec = { trackSlide() }, contentKey = { it.id }, label = "mini-track") { t ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Cover(t.coverUri, if (compact) 38.dp else 44.dp, radius = if (compact) 10.dp else 14.dp,
-                                modifier = Modifier.onGloballyPositioned { if (t.id == track.id) onCoverBounds(it.boundsInRoot()) })
+                                modifier = Modifier.onGloballyPositioned { if (t.id == track.id) onCoverBounds(it.boundsInRoot()) }
+                                    .graphicsLayer { alpha = if (hideCover) 0f else 1f })
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(t.fullTitle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, color = Color.White)
@@ -305,7 +309,7 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
                 }
                 if (!compact) LikeButton(track, iconSize = 22.dp)
                 Box(contentAlignment = Alignment.Center) {
-                    if (now.buffering) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(36.dp))
+                    if (rememberSlowBuffering(now.buffering)) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(36.dp))
                     PressButton(onClick = { app.player.toggle() }) { PlayPauseIcon(now.playing, Color.White, 28.dp) }
                 }
                 if (!compact) PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(PlayerIcons.Forward, "Следующий", tint = Color.White, modifier = Modifier.size(26.dp)) }
@@ -721,6 +725,20 @@ private fun DownloadPill(track: Track, downloaded: Boolean, modifier: Modifier =
     )
 }
 
+/**
+ * True only once the player has been loading for a while without a break. A seek inside what is already loaded
+ * buffers for a few milliseconds, and the spinner flashed round the button on every one; a real wait still shows it.
+ */
+@Composable
+private fun rememberSlowBuffering(buffering: Boolean): Boolean {
+    var slow by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(buffering) {
+        slow = false
+        if (buffering) { kotlinx.coroutines.delay(650); slow = true }
+    }
+    return slow && buffering
+}
+
 @Composable
 private fun PlayButton(playing: Boolean, buffering: Boolean, beat: () -> Float = { 0f }, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
@@ -728,7 +746,7 @@ private fun PlayButton(playing: Boolean, buffering: Boolean, beat: () -> Float =
     val scale by animateFloatAsState(if (pressed) 0.88f else 1f, Bouncy, label = "play-press")
     // A fixed size: the spinner appears around the button without moving anything.
     Box(Modifier.size(86.dp), contentAlignment = Alignment.Center) {
-        if (buffering) CircularProgressIndicator(color = Accent, strokeWidth = 3.dp, modifier = Modifier.size(84.dp))
+        if (rememberSlowBuffering(buffering)) CircularProgressIndicator(color = Accent, strokeWidth = 3.dp, modifier = Modifier.size(84.dp))
         Box(
             // It pulses a little on each beat, together with the cover.
             Modifier.size(72.dp).graphicsLayer { val b = 1f + 0.03f * beat(); scaleX = scale * b; scaleY = scale * b }

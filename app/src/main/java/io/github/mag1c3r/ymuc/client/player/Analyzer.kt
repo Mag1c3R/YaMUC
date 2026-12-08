@@ -76,8 +76,10 @@ class Features(
     /** From [heardFromMs] on the track: the notes, 12 a second (see [Listen.chroma]). */
     var heardFromMs = 0L
     var chroma = FloatArray(0)
-    /** How sure a classifier is of a voice, one a second; empty: not listened for (the voice rules are off). */
+    /** How sure a classifier is of a voice, one a second. */
     var voice = FloatArray(0)
+    /** The voice was listened for. False: nothing is known about it (the voice rules are off), not "no voice". */
+    var voiceKnown = false
     /** Where the music changes far more than usual (a new section: verse, chorus, drop), ms on the track. */
     var sections: List<Double> = emptyList()
     /** The last moment with audible sound, ms: what follows is dead air. */
@@ -161,6 +163,84 @@ class Features(
         }
         return if (n >= 8) hits.toDouble() / n else null
     }
+    /** The open decision O1 (for the log only; [beatFit] still decides): whether the grid holds, apart from how many
+     *  hits there are. Strong hits are the onset's peaks at 2× its median on [a]…[b] (and at least a tenth of its
+     *  largest, so a quiet stretch gives no noise), 70 ms apart at least. align: the share of their strength within
+     *  35 ms of the grid's eighths. drift: how far those on the grid move off it from the start to the end (the
+     *  Theil–Sen slope of their offsets, times the length), ms. presence: the share of whole bars with a hit within
+     *  35 ms of a quarter (at a quarter of the strong hits there at least); brk: the longest run of bars without. Null under 8 strong hits or 4 bars. Same as iOS. */
+    class GridStats(val align: Double, val drift: Double, val presence: Double, val brk: Int, val peaks: Int) {
+        /** For the log only: how the strong hits keep to the grid's quarters, eighths and sixteenths whatever its
+         *  phase (the strength-weighted resultant length of their phases, 0…1; about 1/√peaks by chance), and where
+         *  they sit against the quarters on average (ms, + late). */
+        var r4 = 0.0; var r8 = 0.0; var r16 = 0.0; var lag = 0.0
+        /** For the log only, a drift that does not lean on the ±35 ms window: the stretch in four parts, in each the
+         *  strength-weighted mean phase of all strong hits against the grid's eighths, unwrapped part to part; the
+         *  spread of those offsets (ms). Parts whose hits keep no eighth period (R under 0.3, or under 3 hits) are
+         *  left out; null when fewer than two parts are left. */
+        var drift2: Double? = null
+    }
+    fun gridStats(a: Double, b: Double): GridStats? {
+        if (!hasGrid || onset.isEmpty()) return null
+        val lo = maxOf(a, heardFromMs.toDouble()); val hi = minOf(b, heardToMs)
+        val i0 = maxOf(0, ((lo - heardFromMs) / hopMs).roundToInt()); val i1 = minOf(onset.size, ((hi - heardFromMs) / hopMs).roundToInt())
+        if (i1 - i0 <= 8 || hi - lo < 16 * beatMs) return null
+        val sorted = onset.copyOfRange(i0, i1).sorted()
+        val thr = maxOf(2 * sorted[sorted.size / 2], 0.1f * sorted.last())
+        if (thr <= 0f) return null
+        val g = maxOf(1, (70 / hopMs).roundToInt())
+        val pt = ArrayList<Double>(); val pv = ArrayList<Double>()
+        for (i in i0 until i1) {
+            if (onset[i] < thr) continue
+            var top = true
+            for (j in maxOf(i0, i - g)..minOf(i1 - 1, i + g)) if (j != i && (onset[j] > onset[i] || (onset[j] == onset[i] && j < i))) { top = false; break }
+            if (top) { pt += heardFromMs + i * hopMs; pv += onset[i].toDouble() }
+        }
+        if (pt.size < 8) return null
+        fun off(t: Double, step: Double): Double { val k = Math.round((t - downbeatMs) / step).toDouble(); return t - (downbeatMs + k * step) }
+        val on = pt.indices.filter { abs(off(pt[it], beatMs / 2)) <= 35 }
+        val align = on.sumOf { pv[it] } / pv.sum()
+        val slopes = ArrayList<Double>()
+        for (x in on.indices) for (y in x + 1 until on.size) {
+            val tx = pt[on[x]]; val ty = pt[on[y]]
+            if (ty - tx > 1) slopes += (off(ty, beatMs / 2) - off(tx, beatMs / 2)) / (ty - tx)
+        }
+        val drift = if (slopes.isEmpty()) 0.0 else abs(slopes.sorted()[slopes.size / 2]) * (hi - lo)
+        // A bar counts as played only with a hit at a quarter of the strong ones on the grid (their 90th percentile)
+        // at least: a pad or a voice in a break leaves faint peaks that may land on the grid by chance.
+        val strong = if (on.isEmpty()) 0.0 else on.map { pv[it] }.sorted()[on.size * 9 / 10]
+        var bars = 0; var hit = 0; var run = 0; var brk = 0; var bar = barAtOrAfter(lo)
+        while (bar + 4 * beatMs <= hi + 1) {
+            val has = on.any { val t = pt[it]; pv[it] >= 0.25 * strong && t >= bar - 35 && t < bar + 4 * beatMs - 35 && abs(off(t, beatMs)) <= 35 }
+            bars++; if (has) { hit++; run = 0 } else { run++; brk = maxOf(brk, run) }
+            bar += 4 * beatMs
+        }
+        if (bars < 4) return null
+        val stats = GridStats(align, drift, hit.toDouble() / bars, brk, pt.size)
+        val total = pv.sum()
+        fun phase(step: Double): Pair<Double, Double> {
+            var c = 0.0; var s = 0.0
+            for (k in pt.indices) { val a = 2 * PI * (pt[k] - downbeatMs) / step; c += pv[k] * kotlin.math.cos(a); s += pv[k] * kotlin.math.sin(a) }
+            return Pair(kotlin.math.hypot(c, s) / total, kotlin.math.atan2(s, c) / (2 * PI) * step)
+        }
+        val q = phase(beatMs)
+        stats.r4 = q.first; stats.lag = q.second; stats.r8 = phase(beatMs / 2).first; stats.r16 = phase(beatMs / 4).first
+        val step = beatMs / 2; val part = (hi - lo) / 4
+        val offs = ArrayList<Double>()
+        for (k in 0 until 4) {
+            val a0 = lo + k * part; val a1 = a0 + part
+            var c = 0.0; var sn = 0.0; var w = 0.0; var n = 0
+            for (j in pt.indices) if (pt[j] >= a0 && pt[j] < a1) {
+                val a = 2 * PI * (pt[j] - downbeatMs) / step; c += pv[j] * kotlin.math.cos(a); sn += pv[j] * kotlin.math.sin(a); w += pv[j]; n++
+            }
+            if (n < 3 || w <= 0 || kotlin.math.hypot(c, sn) / w < 0.3) continue
+            val o = kotlin.math.atan2(sn, c) / (2 * PI) * step
+            if (offs.isEmpty()) offs += o else { val last = offs.last(); var d = o - last; d -= Math.round(d / step) * step; offs += last + d }
+        }
+        if (offs.size >= 2) stats.drift2 = offs.max() - offs.min()
+        return stats
+    }
+
     /** The first section change at least [minBars] bars after [ms], if any. */
     fun sectionAfter(ms: Double, minBars: Double): Double? = sections.firstOrNull { it >= ms + minBars * 4 * beatMs - 30 }
     /** The last section change at or before [ms], if any. */
@@ -188,8 +268,8 @@ object Analyzer {
         return env.features(ending).also {
             it.heardFromMs = env.startMs
             it.chroma = Listen.chroma(env.kept, env.keptCount, env.keptRate)
-            it.voice = Voice.voice(app, env.kept, env.keptCount, env.keptRate)
-            Log.i("YMUC", "automix: $id voice ${it.voice.joinToString("") { v -> if (v >= 0.5f) "V" else if (v >= 0.2f) "v" else "." }}")
+            Voice.voice(app, env.kept, env.keptCount, env.keptRate)?.let { v -> it.voice = v; it.voiceKnown = true }
+            Log.i("YMUC", "automix: $id voice ${if (!it.voiceKnown) "unknown" else it.voice.joinToString("") { v -> if (v >= 0.5f) "V" else if (v >= 0.2f) "v" else "." }}")
             Log.i("YMUC", "automix: $id ${fromMs / 1000}-${toMs / 1000}s bpm=${"%.1f".format(it.bpm)} conf=${"%.2f".format(it.confidence)} " +
                 "steady=${it.steady} meter=${it.meter}/4 sound=${it.firstSoundMs} body=${it.bodyStartMs}-${it.bodyEndMs} intro=${"%.0f".format(it.introDb)}dB " +
                 "in ${SystemClock.elapsedRealtime() - started}ms")
@@ -531,3 +611,16 @@ private class Media3Source(private val source: DataSource, private val uri: Uri)
     override fun getSize(): Long { if (length == -2L) openAt(0); return length }
     override fun close() { if (open) runCatching { source.close() }; open = false }
 }
+
+/** What O1 would decide for a mix from two tracks' stats (the worse of them): "reject", "short", "any", or "unknown"
+ *  when neither was measured (one side unmeasured counts as at most "short"). For the log only. Same as iOS. */
+fun o1Verdict(a: Features.GridStats?, b: Features.GridStats?): String {
+    fun one(s: Features.GridStats) = if (s.align < 0.6 || s.drift > 25 || s.brk >= 2) 0 else if (s.align < 0.8 || s.presence < 0.5) 1 else 2
+    val known = listOfNotNull(a, b)
+    if (known.isEmpty()) return "unknown"
+    val v = minOf(known.minOf { one(it) }, if (known.size < 2) 1 else 2)
+    return listOf("reject", "short", "any")[v]
+}
+fun o1Note(s: Features.GridStats?): String =
+    s?.let { "align ${"%.2f".format(it.align)} drift ${"%.0f".format(it.drift)} ms presence ${"%.2f".format(it.presence)} brk ${it.brk} peaks ${it.peaks} " +
+        "[R 4/8/16 ${"%.2f/%.2f/%.2f".format(it.r4, it.r8, it.r16)} lag ${"%+.0f".format(it.lag)} ms drift2 ${it.drift2?.let { d -> "%.0f ms".format(d) } ?: "-"}]" } ?: "not measured"
