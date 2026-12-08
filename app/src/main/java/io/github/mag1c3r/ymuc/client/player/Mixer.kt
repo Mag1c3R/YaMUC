@@ -75,22 +75,22 @@ class Mixer(
     }
 
     /** The kind of music, from the album's genre on Yandex: how long a blend it takes and which DJ effect suits it.
-     *  Dance music mixes over long phrases, rap over a few bars (or a cut), pop in between; rock, acoustic and
-     *  classical music is not beatmatched at all. Same as the iOS app's. */
+     *  Dance music mixes over long phrases, rap over a few bars (or a cut), pop in between; acoustic and classical
+     *  music is not beatmatched at all, rock only with pop or rock. Same as the iOS app's. */
     private enum class GenreClass(val log: String, val leads: List<Int>, val fullBars: Double) {
         // Leads in bars before the swap, longest first (with the tail after the swap, a dance blend runs 19–28 bars,
         // rap 6–10, the rest 10–19), and the overlap that scores full marks. In order: the stricter first.
-        ACOUSTIC("acoustic", listOf(16, 8), 16.0), HIPHOP("hiphop", listOf(8, 4), 6.0), POP("pop", listOf(16, 8), 16.0), DANCE("dance", listOf(24, 16), 28.0);
+        ACOUSTIC("acoustic", listOf(16, 8), 16.0), ROCK("rock", listOf(16, 8), 16.0), HIPHOP("hiphop", listOf(8, 4), 6.0),
+        POP("pop", listOf(16, 8), 16.0), DANCE("dance", listOf(24, 16), 28.0);
         companion object {
-            fun of(genre: String?): GenreClass? {
-                val g = genre?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-                fun has(w: List<String>) = w.any { g.contains(it) }
-                return when {
-                    has(listOf("rock", "metal", "punk", "alternative", "classical", "jazz", "folk", "bard", "blues", "country", "soundtrack", "acoustic", "ambient", "romance", "newage")) -> ACOUSTIC
-                    has(listOf("rap", "hip", "trap", "phonk", "grime", "drill")) -> HIPHOP
-                    has(listOf("dance", "electr", "house", "techno", "trance", "dnb", "drum", "bass", "dubstep", "edm", "club", "disco", "breakbeat", "garage", "idm")) -> DANCE
-                    else -> POP
-                }
+            /** The kind of mix a genre gets, read off its family on `GenreTree` (the one list of genres for both rules). */
+            fun of(genre: String?): GenreClass? = when (GenreTree.family(genre)) {
+                null -> null
+                GenreTree.Family.ACOUSTIC -> ACOUSTIC
+                GenreTree.Family.ROCK -> ROCK
+                GenreTree.Family.URBAN -> HIPHOP
+                GenreTree.Family.ELECTRONIC -> DANCE
+                GenreTree.Family.POP -> POP
             }
             /** For a pair: the stricter of the two known kinds (pop when neither is known). */
             fun pair(a: String?, b: String?): GenreClass = listOfNotNull(of(a), of(b)).minOrNull() ?: POP
@@ -104,7 +104,8 @@ class Mixer(
 
     /** How well two genres go together, 0…1, on a tree of families: the same genre 1, the same family (rap and R&B,
      *  house and techno) 0.85, neighbouring families (pop and dance, pop and rap, rap and dance) 0.6–0.65, pop and
-     *  rock 0.5, the rest less; unknown 0.75. Below 0.4 two tracks are not blended. Same as iOS. */
+     *  rock 0.5, the rest less; unknown 0.75. Below 0.4 two tracks are not blended, below 0.7 only the shorter blend
+     *  is tried. `GenreClass` (the mix's style) is read off the same families. Same as iOS. */
     private object GenreTree {
         enum class Family { ACOUSTIC, ROCK, URBAN, ELECTRONIC, POP }
         fun family(genre: String?): Family? {
@@ -389,8 +390,8 @@ class Mixer(
             }
             start = maxOf(start, minOf(earliest, end - 4000))
             val nextStart = ((inn?.firstSoundMs ?: 0L) - 100).coerceAtLeast(0)
-            // Plain for acoustic music; the rest is filtered: this track thins out while the next one's bass waits.
-            val flavor = if (cls == GenreClass.ACOUSTIC) Flavor.PLAIN else Flavor.FILTERED
+            // Plain for acoustic music and rock; the rest is filtered: this track thins out while the next one's bass waits.
+            val flavor = if (cls <= GenreClass.ROCK) Flavor.PLAIN else Flavor.FILTERED
             val duck = duckWindow(start.toDouble(), end.toDouble()) { nextStart + (it - start) }
             Log.i("YMUC", "automix plan: $current→$next FADE $start-$end (${"%.1f".format((end - start) / 1000.0)} s, ${if (shape < 1f) "under its own fade" else "loud ending"}) " +
                 "dead air cut at $lastSound of $duration next from $nextStart, trim in ${"%.1f".format(trimIn)} dB, ${flavor.log}, voice duck ${duckNote(duck)}; $genreNote — $why")
@@ -405,7 +406,9 @@ class Mixer(
         fun fallback(why: String, best: Double? = null): Plan {
             val o = out
             if (o == null || !o.hasGrid) return fade(why)
-            if (cls == GenreClass.ACOUSTIC) return fade("${cls.log} music is not cut; $why")
+            // A cut counts bars of four beats: a waltz (on either side) fades instead.
+            if (o.meter != 4 || (inn?.meter ?: 4) != 4) return fade("time signature ${o.meter}/4 and ${inn?.meter ?: 4}/4; $why")
+            if (cls <= GenreClass.ROCK) return fade("${cls.log} music is not cut; $why")
             if (cls == GenreClass.POP && natural != null) return fade("it ends on its own; $why")
             val bar = 4 * o.beatMs
             val sure = o.phraseSure >= 0.15
@@ -439,12 +442,13 @@ class Mixer(
         }
         if (cls == GenreClass.ACOUSTIC) return fade("${cls.log} music is not beatmatched")
         if (out == null || inn == null) return fallback("not analysed")
-        if (!stretchOk) return fallback("tempo ${"%.1f".format(out.bpm)}/${"%.1f".format(inn.bpm)} is more than ±8 % apart")
-        if (!out.hasGrid || !inn.hasGrid) return fallback("no beat grid")
         val o = out; val i = inn
-        // Time signatures: a waltz is not beatmatched (its bars are not this grid's), nor with a 4/4 track.
+        // Time signatures first: a waltz is not beatmatched (its bars are not this grid's), nor with a 4/4 track, nor
+        // cut on bars of four beats when the tempos are apart. It fades.
         val meterNote = "meter ${o.meter}/4 (${o.accents.joinToString("/") { "%.2f".format(it) }}) and ${i.meter}/4 (${i.accents.joinToString("/") { "%.2f".format(it) }})"
         if (o.meter != 4 || i.meter != 4) return fade("time signature: $meterNote")
+        if (!stretchOk) return fallback("tempo ${"%.1f".format(out.bpm)}/${"%.1f".format(inn.bpm)} is more than ±8 % apart")
+        if (!out.hasGrid || !inn.hasGrid) return fallback("no beat grid")
         if (genreFit < 0.4) return fallback("genres too far apart (${"%.2f".format(genreFit)})")
 
         val beat = o.beatMs; val bar = 4 * beat; val phrase = 8 * bar
@@ -462,7 +466,9 @@ class Mixer(
         val fit = fits.filterNotNull().minOrNull()
         val fitNote = "beat fit ${fits.joinToString("/") { f -> f?.let { "%.2f".format(it) } ?: "-" }}"
         if (fit != null && fit < 0.45) return fallback("unsteady beat ($fitNote)")
-        val leads = if ((fit ?: 1.0) < 0.65) listOf(cls.leads.last()) else cls.leads
+        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only, as a shaky beat.
+        val shortGenre = genreFit < 0.7
+        val leads = if ((fit ?: 1.0) < 0.65 || shortGenre) listOf(cls.leads.last()) else cls.leads
 
         // Where the basses may swap: the last phrase start before the end of the music (or up to two phrases
         // earlier), and the last section change if it is elsewhere.
@@ -531,13 +537,11 @@ class Mixer(
                     var lv = 0.0
                     run { var q = start; val upAt = if (hard) m - beat / 2 else midFrom; while (q < upAt) { if (i.voiced(inTime(q))) lv += 0.5; q += 500.0 } }
                     val leadPen = 0.08 * minOf(1.0, lv / 4)
-                    // Genres: up to +0.03 for the same one, −0.01 for neighbouring families.
-                    val gs = 0.1 * (genreFit - 0.7)
-                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * shift + tr - leadPen + gs
+                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * shift + tr - leadPen
                     cands += Cand(shift, lead, start, swap, end, nextStart, hard, midFrom, midTo, ratio0, score,
                         "tempo ${"%.2f".format(t)} keys ${"%.2f".format(hs)}${h?.let { "(${"%.2f".format(it)})" } ?: "(-)"} voices ${"%.2f".format(vs)}(${v}s) " +
                         "phrase ${"%.2f".format(ph)} overlap ${"%.2f".format(ov)} sections ${"%.2f".format(sec)} trend ${"%+.1f".format(trend)}dB(${"%+.2f".format(tr)}) " +
-                        "lead voice ${lv}s(-${"%.2f".format(leadPen)}) genre ${"%+.2f".format(gs)}",
+                        "lead voice ${lv}s(-${"%.2f".format(leadPen)})",
                         "${if (sw.section) "section" else "phrase"} swap, next on ${if (anchor.section) "its first section" else if (abs(anchor.at - drop) < 50) "its drop" else "a phrase by its drop"}")
                 }
             }
@@ -584,13 +588,15 @@ class Mixer(
         var u = if (drawn) seed(current, next, "pick") * weights.sum() else 0.0; var k = 0
         while (k < pool.size - 1 && u >= weights[k]) { u -= weights[k]; k++ }
         val c = pool[k].c; val best = pool[k].score; val syncNote = pool[k].note
-        val duck = duckWindow(c.start, c.end) { c.nextStart + (it - c.start) * c.rate }
+        // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
+        // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
+        val duck = if (c.hardMid) null else duckWindow(c.midFrom, c.midTo) { c.nextStart + (it - c.start) * c.rate }
         val flavor = when (cls) { GenreClass.DANCE -> Flavor.DANCE; GenreClass.HIPHOP -> Flavor.HIPHOP; else -> Flavor.POP }
         val overlapS = (c.end - c.start) / 1000
         Log.i("YMUC", "automix plan: $current→$next BLEND mix ${c.start.toLong()}-${c.end.toLong()} overlap ${"%.1f".format(overlapS)} s " +
             "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier; ${c.where}) " +
             "mids ${if (c.hardMid) "cut on a beat" else "crossfade"} next from ${c.nextStart.toLong()} ratio ${"%.3f".format(c.rate)} " +
-            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; $fitNote; $genreNote; " +
+            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; $fitNote; $genreNote${if (shortGenre) ", shorter blend" else ""}; " +
             "$meterNote; style ${flavor.log}, echo ${echo(beat).toLong()} ms, voice duck ${duckNote(duck)}$skipNote")
         return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, c.start.toLong(), c.swap.toLong(), c.end.toLong(), c.nextStart.toLong(),
             c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut,
