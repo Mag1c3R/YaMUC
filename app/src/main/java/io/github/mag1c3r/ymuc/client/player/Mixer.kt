@@ -140,10 +140,8 @@ class Mixer(
         val start: Long, val swap: Long, val end: Long,
         /** Where the next track is cued, and when (on the playing track) it starts to play. */
         val nextStart: Long, val inAt: Long,
-        /** How far the next track's media runs per ms of this one's (for positions), and the players' speeds. */
+        /** How far the next track's media runs per ms of this one's: it plays at this one's tempo through the mix. */
         val rate: Float, val beatMs: Double, val aligned: Boolean, val style: Style,
-        /** This track's speed once it has reached the next one's tempo. */
-        val outSpeed: Float = 1f,
         /** The mids change over between these, on the playing track (a beat apart: a clean swap, for clashing keys). */
         val midFrom: Long = 0, val midTo: Long = 0,
         /** The next track's level and this one's during the mix, dB, so that both sound as loud. */
@@ -153,18 +151,37 @@ class Mixer(
         /** How the mix is styled for the music (see [Flavor]), the echo's delay, and where this track's voice is turned
          *  down while both sing (its mids, −8 dB), on the playing track. */
         val flavor: Flavor = Flavor.PLAIN, val echoMs: Double = 500.0, val duckFrom: Long = 0, val duckTo: Long = 0,
+        /** Beat pins: bar by bar over the mix, how far the next track's hits really are off this one's, as a shift of
+         *  the next track (its ms) at a moment of this one. The tempo ratio and the one offset hold the beats together
+         *  on the whole; the pins take up what is left, a tempo that wanders a little within a track. Between pins the
+         *  shift changes evenly, never faster than 1 % of the speed; after the last one it holds. Same as iOS. */
+        val pins: List<Pin> = emptyList(),
+        /** After the hand-over the next track's tempo goes back to its own: it waits [relWaitMs], then eases back over
+         *  [relLenMs] (0: the tempo was not changed). See [release]. */
+        val relWaitMs: Long = 0, val relLenMs: Long = 0,
     ) {
-        val label get() = if (style == Style.DJ) fx.label else style.label
-        /** The tempo glides from this track's to the next one's, both decks locked together: (this track's speed, the
-         *  next one's) at [pos]. The two meet halfway at the swap: this track goes half the way over the lead, the next
-         *  one the rest after the swap, so neither is stretched much while it is the one heard. Same as iOS. */
-        fun speeds(pos: Long): Pair<Float, Float> {
-            fun ease(x: Float): Float { val t = x.coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
-            val mid = sqrt(outSpeed)
-            val o = if (pos < swap) 1f + (mid - 1f) * ease((pos - start).toFloat() / (swap - start).coerceAtLeast(1))
-                    else mid + (outSpeed - mid) * ease((pos - swap).toFloat() / (end - swap).coerceAtLeast(1))
-            return o to o * rate
+        class Pin(val at: Double, val shift: Double)
+        /** The pins' shift of the next track at [pos], ms: 0 before them, the last one's after. */
+        fun pinShift(pos: Long): Double {
+            if (pins.size < 2 || pos <= pins[0].at) return 0.0
+            if (pos >= pins.last().at) return pins.last().shift
+            var k = 0
+            while (k + 2 < pins.size && pins[k + 1].at <= pos) k++
+            val a = pins[k]; val b = pins[k + 1]
+            return a.shift + (b.shift - a.shift) * (pos - a.at) / (b.at - a.at).coerceAtLeast(1.0)
         }
+        /** What the pins add to the next track's speed at [pos] (its ms per ms of this one's): 0 outside them. */
+        fun pinSlope(pos: Long): Double {
+            if (pins.size < 2 || pos < pins[0].at || pos >= pins.last().at) return 0.0
+            var k = 0
+            while (k + 2 < pins.size && pins[k + 1].at <= pos) k++
+            return (pins[k + 1].shift - pins[k].shift) / (pins[k + 1].at - pins[k].at).coerceAtLeast(1.0)
+        }
+        val label get() = if (style == Style.DJ) fx.label else style.label
+        /** The tempo through the mix: (this track's speed, the next one's). This track keeps its own tempo all through;
+         *  the next one plays at this one's (`rate`) and goes back to its own after the hand-over. Same as iOS. */
+        @Suppress("UNUSED_PARAMETER")
+        fun speeds(pos: Long): Pair<Float, Float> = 1f to rate
         /** This track's voice while both sing: 1, or down to 0.4 (−8 dB) with half-second ramps. */
         fun duck(pos: Long): Float {
             if (duckTo <= duckFrom) return 1f
@@ -220,6 +237,7 @@ class Mixer(
     /** How many times the mix changed a deck's speed (each change is a tiny seam in the sound). */
     private var speedSets = 0
     private var rampAt = 0L
+    private var rampLen = 12_000L
     private var trimFrom = 0f
     private var trimAt = 0L
     private var holdUntil = 0L
@@ -275,7 +293,7 @@ class Mixer(
         val p = a.player
         // After an automix that changed the tempo, the track eases back to its own speed.
         if (!mixing && rampAt > 0) {
-            val k = ((SystemClock.elapsedRealtime() - rampAt) / 12_000f).coerceIn(0f, 1f)
+            val k = ((SystemClock.elapsedRealtime() - rampAt).toFloat() / rampLen).coerceIn(0f, 1f)
             val smooth = k * k * (3 - 2 * k)
             p.playbackParameters = PlaybackParameters(rampFrom + (1f - rampFrom) * smooth)
             if (k >= 1f) rampAt = 0
@@ -614,6 +632,11 @@ class Mixer(
         while (k < pool.size - 1 && u >= weights[k]) { u -= weights[k]; k++ }
         val c = pool[k].c; val best = c.score; val syncNote = pool[k].note
         o1Log(c, "chosen $current→$next (${if (sure) "confirmed" else "not checked"})")
+        // Beats confirmed: each bar of the mix pinned (see [pins]). Not checked: the offset is not known well enough to
+        // pin anything.
+        val pinned = if (sure) pins(o, i, c.start, c.end, c.nextStart, c.rate, beat) else emptyList<Plan.Pin>() to "beat pins: none (beats not checked)"
+        val rel = release(i, c.nextStart + (c.end - c.start) * c.rate, c.rate)
+        Log.i("YMUC", "automix: tempo back ${rel.third}")
         // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
         // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
         val duck = if (c.hardMid) null else duckWindow(c.midFrom, c.midTo) { c.nextStart + (it - c.start) * c.rate }
@@ -622,11 +645,101 @@ class Mixer(
         Log.i("YMUC", "automix plan: $current→$next BLEND mix ${c.start.toLong()}-${c.end.toLong()} overlap ${"%.1f".format(overlapS)} s " +
             "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier; ${c.where}) " +
             "mids ${if (c.hardMid) "cut on a beat" else "crossfade"} next from ${c.nextStart.toLong()} ratio ${"%.3f".format(c.rate)} " +
-            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; beat fit ${c.fit}; $genreNote${if (shortGenre) ", shorter blend" else ""}; " +
+            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; ${pinned.second}; beat fit ${c.fit}; $genreNote${if (shortGenre) ", shorter blend" else ""}; " +
             "$meterNote; style ${flavor.log}, echo ${echo(beat).toLong()} ms, voice duck ${duckNote(duck)}${if (voiceKnown) "" else " (voice unknown)"}$skipNote$unsteadyNote")
         return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, c.start.toLong(), c.swap.toLong(), c.end.toLong(), c.nextStart.toLong(),
-            c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut,
-            flavor = flavor, echoMs = echo(beat), duckFrom = duck?.first?.toLong() ?: 0, duckTo = duck?.second?.toLong() ?: 0)
+            c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut,
+            flavor = flavor, echoMs = echo(beat), duckFrom = duck?.first?.toLong() ?: 0, duckTo = duck?.second?.toLong() ?: 0, pins = pinned.first,
+            relWaitMs = rel.first.toLong(), relLenMs = rel.second.toLong())
+    }
+
+    /**
+     * When the next track's tempo goes back to its own after the mix: over 6.5 s, and only while its voice rests, so
+     * that the voice is not heard while the tempo moves. [from]: the next track's moment at the mix end; the wait and
+     * the length in this track's ms (the next one runs [rate] of its own ms per one of them).
+     * - Voice not known, or the tempo not changed (within 0.2 %): at the mix end, over 6.5 s.
+     * - Silent at the mix end: at once, over the voice's gap less half a second, 6.5 s at most and 2 s at least.
+     * - Singing at the mix end: from the first rest of a second or more within 8 s, over that rest (2…6.5 s); no such
+     *   rest: at the mix end, over 6.5 s (logged). Same as iOS.
+     */
+    private fun release(i: Features, from: Double, rate: Double): Triple<Double, Double, String> {
+        val full = 6500.0; val least = 2000.0; val look = 8
+        if (abs(rate - 1) <= 0.002) return Triple(0.0, 0.0, "not needed")
+        if (!i.voiceKnown || i.heardToMs <= from + 1000) return Triple(0.0, full, "at the mix end over 6.5 s (voice unknown)")
+        // The voice second by second from the mix end on (on the next track's clock): where it rests and where it sings.
+        fun voiced(k: Int) = i.voiced(from + k * 1000.0)
+        val span = minOf(look + 8, ((i.heardToMs - from) / 1000).toInt())
+        fun gap(k0: Int): Int { var k = k0; while (k < span && !voiced(k)) k++; return k - k0 }
+        if (!voiced(0)) {
+            val g = gap(0) * 1000.0 / rate; val len = (g - 500).coerceIn(least, full)
+            return Triple(0.0, len, "at the mix end over ${"%.1f".format(len / 1000)} s (voice rests ${if (gap(0) >= span) "on" else "%.0f s".format(g / 1000)})")
+        }
+        var k = 1
+        while (k <= look && k < span) {
+            if (!voiced(k) && gap(k) >= 1) {
+                val g = gap(k) * 1000.0 / rate; val len = (g - 500).coerceIn(least, full)
+                return Triple(k * 1000.0 / rate, len, "${"%.0f".format(k / rate)} s after the mix end, in the voice's rest, over ${"%.1f".format(len / 1000)} s")
+            }
+            k++
+        }
+        return Triple(0.0, full, "at the mix end over 6.5 s (the voice does not rest within $look s)")
+    }
+
+    /**
+     * Beat pins over the mix ([start]…[end] on this track, both heard): in a window of two bars around each bar line,
+     * the next track's onsets are laid on this one's at every lag within half a beat, in half-hop steps (the onsets read
+     * between their frames). A bar counts if its best lag within ±60 ms of the plan stands 3σ or more above all those
+     * lags (as the beat check over the whole lead) and is not at the edge of the ±60 ms, and if it is within 12 ms of
+     * the median of it and its neighbours (a lone jump is a wrong match, not a tempo). The lags left are averaged with their neighbours, three at a time. Fewer than 3 bars: no pins. The pins
+     * start at 0 at the mix start (the offset is already put right) and change by at most 1 % of the speed. Same as iOS.
+     */
+    private fun pins(o: Features, i: Features, start: Double, end: Double, nextStart: Double, rate: Double, beat: Double): Pair<List<Plan.Pin>, String> {
+        val bar = 4 * beat; val hop = o.hopMs; val maxLag = 60.0; val step = hop / 2
+        fun read(f: Features, t: Double): Double {
+            val x = (t - f.heardFromMs) / f.hopMs; val k = kotlin.math.floor(x).toInt()
+            if (k < 0 || k + 1 >= f.onset.size) return 0.0
+            val u = x - k
+            return f.onset[k] * (1 - u) + f.onset[k + 1] * u
+        }
+        val a = maxOf(start, o.heardFromMs.toDouble()); val b = minOf(end, o.heardToMs)
+        val n = (2 * bar / hop).toInt(); val lags = (maxLag / step).toInt(); val wide = maxOf(lags + 1, (beat / 2 / step).toInt())
+        val raw = mutableListOf<Pair<Double, Double>>(); var tried = 0
+        var c = a + bar
+        while (c + bar <= b + 1e-3) {
+            tried++
+            val from = c - bar
+            // The next track must be heard over the whole window too.
+            if (nextStart + (from - start) * rate - wide * step < i.heardFromMs || nextStart + (c + bar - start) * rate + wide * step > i.heardToMs) { c += bar; continue }
+            val x = DoubleArray(n) { read(o, from + it * hop) }
+            val mx = x.average()
+            var best = -2.0; var bestK = 0; val all = ArrayList<Double>()
+            for (k in -wide..wide) {
+                val lag = k * step
+                val y = DoubleArray(n) { read(i, nextStart + (from + it * hop + lag - start) * rate) }
+                val my = y.average()
+                var dot = 0.0; var xx = 0.0; var yy = 0.0
+                for (j in 0 until n) { val u = x[j] - mx; val v = y[j] - my; dot += u * v; xx += u * u; yy += v * v }
+                val r = if (xx > 0 && yy > 0) dot / sqrt(xx * yy) else 0.0
+                all += r
+                if (abs(k) <= lags && r > best) { best = r; bestK = k }
+            }
+            val mean = all.average(); val sd = sqrt(all.sumOf { (it - mean) * (it - mean) } / all.size)
+            if (sd > 0 && (best - mean) / sd >= 3 && abs(bestK) < lags) raw += c to bestK * step
+            c += bar
+        }
+        val kept = raw.filterIndexed { j, p ->
+            val near = raw.subList(maxOf(0, j - 1), minOf(raw.size, j + 2)).map { it.second }.sorted()
+            abs(p.second - near[near.size / 2]) <= 12.0
+        }
+        if (kept.size < 3) return emptyList<Plan.Pin>() to "beat pins: none (${kept.size} of $tried bars clear)"
+        val smooth = kept.indices.map { j -> kept[j].first to kept.subList(maxOf(0, j - 1), minOf(kept.size, j + 2)).map { it.second }.average() }
+        val pins = mutableListOf(Plan.Pin(start, 0.0))
+        for ((at, lag) in smooth) {
+            val last = pins.last(); if (at <= last.at) continue
+            val most = 0.01 * (at - last.at)
+            pins += Plan.Pin(at, last.shift + (lag * rate - last.shift).coerceIn(-most, most))
+        }
+        return pins to "beat pins: ${kept.size} of $tried bars, shift ${"%+.0f".format(pins.minOf { it.shift })}…${"%+.0f".format(pins.maxOf { it.shift })} ms"
     }
 
     /** Levels to make the next track as loud as this one: Yandex's loudness (r128), else the measured one, which only
@@ -804,10 +917,12 @@ class Mixer(
                 if (!swapped) when (pl.fx) {
                     Fx.ECHO -> { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
                     Fx.REPEATER -> {
-                        // A roll over the last bar: the last beat loops, then a half, a quarter and an eighth of it.
+                        // A roll over the last bar: the last beat loops for two beats, then its second half (eighths)
+                        // for the last two. It never goes faster: shorter slices stutter. A half under 180 ms (over
+                        // 166 BPM) stays a whole beat. Same as iOS.
                         o.highPassHz = 40f * Math.pow(15.0, f.toDouble()).toFloat()
                         val q = Math.floor((pos - (pl.swap - bar)) / pl.beatMs + 1e-6).toInt()
-                        if (q >= 0) o.repeatMs = (pl.beatMs / Math.pow(2.0, minOf(3, q).toDouble())).toFloat()
+                        if (q >= 0) o.repeatMs = (if (q >= 2 && pl.beatMs / 2.0 >= 180) pl.beatMs / 2.0 else pl.beatMs.toDouble()).toFloat()
                         if (q >= 3) o.echoSend = 0.35f
                     }
                     Fx.TAPE_STOP -> {
@@ -828,7 +943,9 @@ class Mixer(
         }
         // The tempo glides to the next track's, both decks together; the next track's beats are held on this one's.
         // Speeds change in steps of ~0.6 % (a few dozen over the glide, not 25 a second), and exactly to the end value.
-        val (outSpeed, inSpeed) = pl.speeds(pos)
+        val (outSpeed, inSpeed0) = pl.speeds(pos)
+        // The beat pins: the next track runs the pins' slope faster or slower, and the lock holds it on the pinned place.
+        val inSpeed = inSpeed0 * (1 + pl.pinSlope(pos) / pl.rate).toFloat()
         val fine = pos >= pl.swap
         setSpeed(out, outSpeed, fine)
         // The beat lock looks twice a second and leaves small errors alone: chasing the position's jitter every tick
@@ -837,7 +954,7 @@ class Mixer(
             val now = SystemClock.elapsedRealtime()
             if (now - lockAt >= 500) {
                 lockAt = now
-                val error = inn.currentPosition - (pl.nextStart + pl.rate * (pos - pl.inAt))
+                val error = inn.currentPosition - (pl.nextStart + pl.rate * (pos - pl.inAt) + pl.pinShift(pos).toFloat())
                 lockFix = if (abs(error) < 20) 1f else 1 - (error * 0.0004f).coerceIn(-0.015f, 0.015f)
             }
         } else lockFix = 1f
@@ -845,7 +962,7 @@ class Mixer(
         app.track(pl.next)?.let { t ->
             publish(Mix(pl.kind, t, Mix.Phase.MIXING, pl.start, pl.end, pl.nextStart, pl.nextEnd,
                 k, if (pos >= pl.inAt) inn.currentPosition else pl.nextStart, inn.duration.takeIf { it != C.TIME_UNSET } ?: t.durationMs,
-                swapMs = pl.swap, swapped = swapped, label = pl.label, ramping = pl.outSpeed != 1f && pos < pl.end))
+                swapMs = pl.swap, swapped = swapped, label = pl.label, ramping = pl.rate != 1f && pos < pl.end))
         }
         if (k >= 1f) handOver()
     }
@@ -870,7 +987,9 @@ class Mixer(
         old.player.stop(); old.player.clearMediaItems()
         old.player.volume = 1f; old.fx.restAll(); old.player.playbackParameters = PlaybackParameters.DEFAULT
         a = new; b = old
-        rampFrom = new.player.playbackParameters.speed; rampAt = SystemClock.elapsedRealtime()
+        // The next track's tempo back to its own: when and over how long the plan says (while its voice rests).
+        rampFrom = new.player.playbackParameters.speed
+        rampAt = SystemClock.elapsedRealtime() + (pl?.relWaitMs ?: 0); rampLen = pl?.relLenMs?.takeIf { it > 0 } ?: 12_000L
         // The screen keeps the finished mix for a moment, until it has caught up with the new player.
         holdUntil = SystemClock.elapsedRealtime() + 700
         Log.i("YMUC", "mix: handed over to ${new.player.currentMediaItem?.mediaId}, $speedSets speed changes")
