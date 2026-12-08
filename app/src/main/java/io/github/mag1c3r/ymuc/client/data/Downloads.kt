@@ -153,13 +153,16 @@ class Downloads(context: Context, private val api: Api, private val restore: Res
         }
         if (track.available) {
             try {
-                val s = api.streamUrl(track.id, App.instance.quality.download.value.kbps)
+                val s = api.streamUrl(track.id, App.instance.quality.download.value)
                 if (!s.preview) {
                     val resp = withContext(Dispatchers.IO) { api.http.newCall(Request.Builder().url(s.url).build()).execute() }
                     resp.use {
                         if (!it.isSuccessful) throw ApiException("Файл недоступен (${it.code})")
                         val body = it.body ?: throw ApiException("Пустой ответ")
-                        encrypt(body.byteStream(), body.contentLength(), out) { p -> progress(track.id, p) }
+                        // Yandex's encrypted FLAC is stored decrypted (then encrypted with this app's key, like any download).
+                        val input = s.aesKey?.let { k -> javax.crypto.CipherInputStream(body.byteStream(), Cipher.getInstance("AES/CTR/NoPadding")
+                            .apply { init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), IvParameterSpec(ByteArray(16))) }) } ?: body.byteStream()
+                        encrypt(input, body.contentLength(), out) { p -> progress(track.id, p) }
                     }
                     return false
                 }

@@ -10,7 +10,9 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import io.github.mag1c3r.ymuc.client.App
 import io.github.mag1c3r.ymuc.client.data.Quality
 import io.github.mag1c3r.ymuc.client.data.Downloads
@@ -85,25 +87,35 @@ class TrackDataSource(private val app: App) : DataSource {
         }
         if (download.isFile) return delegate(EncryptedFileDataSource(app.downloads.key), dataSpec)
 
-        // Each quality is cached apart, so switching to «Превосходное» really brings the better file.
+        // Each quality is cached apart, so switching to «Превосходное» really brings the better file. FLAC is kept as
+        // "y:<id>:flac" whatever its container (the extractor reads the file itself).
         val quality = app.quality.stream.value
         val cacheKey = "y:$id:${quality.kbps}"
-        if (cached(cacheKey)) return fromCache(cacheKey)
+        // For «Без потерь» an MP3 already cached does not stop the FLAC: Yandex is asked first (where it has no FLAC,
+        // the MP3 it gives still comes from the cache).
+        if (quality.lossless && cached("y:$id:flac")) return fromCache("y:$id:flac")
+        if (!quality.lossless && cached(cacheKey)) return fromCache(cacheKey)
 
         val track = app.track(id)
         if (track?.available != false) {
             try {
-                val s = runBlocking { app.api.streamUrl(id, quality.kbps) }
+                val s = runBlocking { app.api.streamUrl(id, quality) }
                 // For a base track this is the fallback when the base failed: a full stream only, not a preview.
                 if (!s.preview || !inBase) {
-                    Log.i("YMUC", "track $id: yandex${if (s.preview) " preview" else ""}${if (inBase) " (base unavailable)" else ""}")
-                    return delegate(app.cacheFactory.createDataSource(),
-                        dataSpec.buildUpon().setUri(s.url).setKey(if (s.preview) "p:$id" else cacheKey).build())
+                    Log.i("YMUC", "track $id: yandex${if (s.preview) " preview" else ""}${if (s.lossless) " ${s.codec}" else ""}${if (inBase) " (base unavailable)" else ""}")
+                    val key = if (s.preview) "p:$id" else if (s.lossless) "y:$id:flac" else cacheKey
+                    // An encrypted file is decrypted on its way into the cache, so the cache holds the plain audio.
+                    val source = s.aesKey?.let { k ->
+                        CacheDataSource.Factory().setCache(app.mediaCache)
+                            .setUpstreamDataSourceFactory { AesCtrDataSource(OkHttpDataSource.Factory(app.api.http).createDataSource(), k) }
+                            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR).createDataSource()
+                    } ?: app.cacheFactory.createDataSource()
+                    return delegate(source, dataSpec.buildUpon().setUri(s.url).setKey(key).build())
                 }
             } catch (e: Exception) { error = error ?: e }
         }
         // Offline: any quality already in the cache is better than nothing.
-        Quality.entries.reversed().map { "y:$id:${it.kbps}" }.firstOrNull(::cached)?.let { return fromCache(it) }
+        (listOf("y:$id:flac") + Quality.entries.reversed().map { "y:$id:${it.kbps}" }).firstOrNull(::cached)?.let { return fromCache(it) }
         throw IOException(error?.message ?: "Трек недоступен", error)
     }
 
@@ -117,6 +129,37 @@ class TrackDataSource(private val app: App) : DataSource {
     override fun getUri(): Uri? = uri
     override fun getResponseHeaders(): Map<String, List<String>> = inner?.responseHeaders ?: emptyMap()
     override fun close() { try { inner?.close() } finally { inner = null } }
+}
+
+/** Yandex's encrypted lossless file (AES-CTR, zero nonce), decrypted on the fly from any position. */
+@OptIn(UnstableApi::class)
+class AesCtrDataSource(private val upstream: DataSource, private val key: ByteArray) : DataSource {
+    private var cipher: Cipher? = null
+
+    override fun addTransferListener(transferListener: TransferListener) = upstream.addTransferListener(transferListener)
+
+    override fun open(dataSpec: DataSpec): Long {
+        val n = upstream.open(dataSpec)
+        val ctr = java.math.BigInteger.valueOf(dataSpec.position / 16).toByteArray().let { b ->
+            ByteArray(16).also { out -> val src = b.takeLast(16).toByteArray(); System.arraycopy(src, 0, out, 16 - src.size, src.size) }
+        }
+        cipher = Cipher.getInstance("AES/CTR/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"), javax.crypto.spec.IvParameterSpec(ctr))
+            val skip = (dataSpec.position % 16).toInt()
+            if (skip > 0) update(ByteArray(skip))
+        }
+        return n
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val n = upstream.read(buffer, offset, length)
+        if (n > 0) cipher!!.update(buffer, offset, n, buffer, offset)
+        return n
+    }
+
+    override fun getUri(): Uri? = upstream.uri
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+    override fun close() { try { upstream.close() } finally { cipher = null } }
 }
 
 /** Plays a «Скачанные» file: AES-CTR, decrypted on the fly from any position. */

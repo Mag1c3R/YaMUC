@@ -18,8 +18,13 @@ import javax.crypto.spec.SecretKeySpec
 
 class ApiException(message: String, val code: Int = 0) : IOException(message)
 
-/** Stream location of a track; preview = Yandex gave only 30 seconds (no Plus or not signed in). */
-data class StreamUrl(val url: String, val preview: Boolean)
+/**
+ * Stream location of a track; preview = Yandex gave only 30 seconds (no Plus or not signed in).
+ * [codec] is "mp3", "flac" or "flac-mp4"; [aesKey] is set when the file comes encrypted (AES-CTR, zero nonce).
+ */
+data class StreamUrl(val url: String, val preview: Boolean, val codec: String = "mp3", val aesKey: ByteArray? = null) {
+    val lossless get() = codec.startsWith("flac")
+}
 
 /**
  * Yandex Music's API (api.music.yandex.net), the one its own apps use. Requests carry the
@@ -216,7 +221,7 @@ class Api(private val auth: Auth) {
     /** Yandex's lyrics as LRC (with timings) or plain text; null when it has none. */
     suspend fun lyrics(trackId: String, synced: Boolean): String? = withContext(Dispatchers.IO) {
         val ts = System.currentTimeMillis() / 1000
-        val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(LYRICS_KEY.toByteArray(), "HmacSHA256")) }
+        val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(SIGN_KEY.toByteArray(), "HmacSHA256")) }
         val sign = android.util.Base64.encodeToString(mac.doFinal("$trackId$ts".toByteArray()), android.util.Base64.NO_WRAP)
         val r = try { get("tracks/$trackId/lyrics?format=${if (synced) "LRC" else "TEXT"}&timeStamp=$ts&sign=${enc(sign)}") }
             catch (e: ApiException) { if (e.code == 404 || e.code == 400) return@withContext null else throw e }
@@ -234,6 +239,7 @@ class Api(private val auth: Auth) {
         val best = full.filter { it.optInt("bitrateInKbps") <= maxKbps }.maxByOrNull { it.optInt("bitrateInKbps") }
             ?: full.minByOrNull { it.optInt("bitrateInKbps") }
             ?: throw ApiException("Яндекс не отдаёт этот трек")
+        android.util.Log.i("YMUC", "stream $trackId: mp3 ${full.map { it.optInt("bitrateInKbps") }.sorted()} kbps offered, took ${best.optInt("bitrateInKbps")} (limit $maxKbps)${if (best.optBoolean("preview")) ", preview" else ""}")
         val xml = http.newCall(request(best.getString("downloadInfoUrl")).build()).execute().use { it.body?.string().orEmpty() }
         fun tag(name: String) = Regex("<$name>([^<]+)</$name>").find(xml)?.groupValues?.get(1) ?: throw ApiException("Нет ссылки на файл")
         val host = tag("host"); val path = tag("path"); val ts = tag("ts"); val s = tag("s")
@@ -241,14 +247,53 @@ class Api(private val auth: Auth) {
         StreamUrl("https://$host/get-mp3/$sign/$ts$path", best.optBoolean("preview"))
     }
 
+    /**
+     * The lossless file (FLAC) through get-file-info, the request Yandex's own apps use for «без потерь»; null when
+     * Yandex gives this track or account no FLAC (then the caller takes the best MP3).
+     */
+    suspend fun losslessUrl(trackId: String): StreamUrl? = withContext(Dispatchers.IO) {
+        for (transport in listOf("raw", "encraw")) {
+            val ts = System.currentTimeMillis() / 1000
+            val codecs = "flac,flac-mp4"
+            val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(SIGN_KEY.toByteArray(), "HmacSHA256")) }
+            val sign = android.util.Base64.encodeToString(mac.doFinal("$ts${trackId}lossless${codecs.replace(",", "")}$transport".toByteArray()),
+                android.util.Base64.NO_WRAP).trimEnd('=')
+            val r = http.newCall(request("get-file-info?ts=$ts&trackId=$trackId&quality=lossless&codecs=${enc(codecs)}&transports=$transport&sign=${enc(sign)}").build())
+                .execute().use { it.code to it.body?.string().orEmpty() }
+            if (r.first != 200) { android.util.Log.i("YMUC", "stream $trackId: lossless ($transport) refused ${r.first}: ${r.second.take(200)}"); continue }
+            val info = runCatching { JSONObject(r.second) }.getOrNull()?.optJSONObject("result")?.optJSONObject("downloadInfo") ?: continue
+            val codec = info.optString("codec"); val quality = info.optString("quality")
+            val url = info.optString("url").ifEmpty { info.optJSONArray("urls")?.optString(0).orEmpty() }
+            val aes = info.optString("key").takeIf { it.length == 32 || it.length == 64 }
+            android.util.Log.i("YMUC", "stream $trackId: lossless asked → $quality $codec, ${info.optString("transport")}${if (aes != null) ", encrypted" else ""}")
+            if (!codec.startsWith("flac") || !url.startsWith("https://")) return@withContext null
+            if (info.optString("transport") == "encraw" && aes == null) continue
+            return@withContext StreamUrl(url, false, codec, aes?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray())
+        }
+        null
+    }
+
+    /** The stream at [q]: FLAC for «Без потерь» when Yandex has it, else the best MP3 up to the quality's bitrate. */
+    suspend fun streamUrl(trackId: String, q: Quality): StreamUrl {
+        // The player opens a track many times (playback, the automix's reads); one link serves them all for a while.
+        val memo = "$trackId:${q.name}"
+        streams[memo]?.let { (s, at) -> if (System.currentTimeMillis() - at < 10 * 60_000L) return s }
+        val s = (if (q.lossless) runCatching { losslessUrl(trackId) }.onFailure { android.util.Log.w("YMUC", "stream $trackId: lossless failed: ${it.message}") }
+            .getOrNull() else null) ?: streamUrl(trackId, q.kbps)
+        if (streams.size > 200) streams.clear()
+        streams[memo] = s to System.currentTimeMillis()
+        return s
+    }
+    private val streams = java.util.concurrent.ConcurrentHashMap<String, Pair<StreamUrl, Long>>()
+
     companion object {
         const val BASE = "https://api.music.yandex.net/"
         const val CLIENT = "YandexMusicAndroid/24023621"
         /** A random id for this run of the app, sent only while signed out. */
         private val DEVICE = java.util.UUID.randomUUID().toString().replace("-", "")
         private const val SALT = "XGRlBW9FXlekgbPrRHuSiA"
-        /** Key the Yandex Music apps sign lyrics requests with. */
-        private const val LYRICS_KEY = "p93jhgh689SBReK6ghtw62"
+        /** Key the Yandex Music apps sign lyrics and get-file-info requests with. */
+        private const val SIGN_KEY = "p93jhgh689SBReK6ghtw62"
 
         private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
         private fun md5(s: String) = MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
