@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,6 +41,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import io.github.mag1c3r.ymuc.client.App
 import io.github.mag1c3r.ymuc.client.data.Album
+import io.github.mag1c3r.ymuc.client.data.Artist
 import io.github.mag1c3r.ymuc.client.data.Playlist
 import io.github.mag1c3r.ymuc.client.data.Track
 import kotlinx.coroutines.async
@@ -95,6 +100,42 @@ object HomeData {
     /** «Все слушают»: the albums the chart's tracks come from, the hottest first. */
     suspend fun listening(): List<Album> =
         listening ?: app.api.albums(chart().mapNotNull { it.albumId }.distinct().take(30)).also { listening = it }
+
+    private var style: Pair<String, List<Artist>>? = null
+    private val inStyle = HashMap<String, List<Track>>()
+
+    /** The artists met most often among the latest likes, for «В стиле»: one chip each. */
+    suspend fun styleArtists(uid: String): List<Artist> {
+        val latest = likes(uid).take(400)
+        val key = latest.joinToString(",") { it.id }.hashCode().toString()
+        style?.let { if (it.first == key) return it.second }
+        val top = latest.flatMap { t -> t.artists.map { it.id } }.filter { it.isNotEmpty() && it.all(Char::isDigit) }
+            .groupingBy { it }.eachCount().entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .take(10).map { it.key }
+        val artists = app.api.artists(top)
+        style = key to artists
+        return artists
+    }
+
+    /** «В стиле <artist>»: the popular tracks of the artists alike, one round over them and then a second, so the
+     *  shelf goes from artist to artist; what the listener already likes is left out. */
+    suspend fun tracksInStyle(artistId: String): List<Track> {
+        inStyle[artistId]?.let { return it }
+        val alike = app.api.similarArtists(artistId).take(12).map { it.id }
+        val liked = app.likes.value
+        val byArtist = coroutineScope {
+            alike.map { id ->
+                async {
+                    // Their own tracks first (not the ones they only sing on), as Yandex ranks them.
+                    val list = runCatching { app.api.artistTracks(id, size = 10) }.getOrDefault(emptyList())
+                    id to list.filter { it.artists.firstOrNull()?.id == id && it.playable && it.id !in liked }.take(2)
+                }
+            }.awaitAll()
+        }.toMap()
+        val seen = HashSet<String>()
+        val out = (0 until 2).flatMap { round -> alike.mapNotNull { byArtist[it]?.getOrNull(round) } }.filter { seen.add(it.id) }
+        return app.restore.fixAll(out).also { inStyle[artistId] = it }
+    }
 
     /** What came out in the last half year from the artists the listener likes most, newest first. */
     suspend fun releases(uid: String): List<Album> {
@@ -158,6 +199,8 @@ fun HomeScreen(nav: NavController) {
                     else AlbumShelf(list.take(12), nav)
                 }
             }
+            // Tracks in the style of the artists the listener likes.
+            item { InStyleSection(uid ?: "", likes.size, nav) }
         }
         item { ShelfTitle("Чарт") { nav.navigate("chart") } }
         item { Shelf(chart, retryChart) { list -> TrackShelf(list.take(20), nav, numbered = true) { app.player.play(list, it) } } }
@@ -256,6 +299,58 @@ private fun ShelfRow(track: Track, nav: NavController, number: Int?, onPlay: () 
             }
         }
         TrackMenu(track, nav)
+    }
+}
+
+/** «В стиле»: a chip for each of the artists the listener likes most (the title rides in front of them) and,
+ *  under the one picked, popular tracks of the artists alike. */
+@Composable
+private fun InStyleSection(uid: String, likeCount: Int, nav: NavController) {
+    val app = App.instance
+    val (artists, retry) = rememberLoad("style", uid, likeCount, cache = "home") { if (uid.isEmpty()) emptyList() else HomeData.styleArtists(uid) }
+    val list = (artists as? Load.Ready)?.value
+    if (artists is Load.Ready && list.isNullOrEmpty()) return
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }
+    Column(Modifier.padding(top = 22.dp)) {
+        if (list == null) { Shelf(artists, retry) {}; return@Column }
+        val sel = list.firstOrNull { it.id == picked } ?: list.first()
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            item { Text("В стиле", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.padding(end = 4.dp)) }
+            items(list, key = { it.id }) { a -> StyleChip(a, a.id == sel.id) { picked = a.id } }
+        }
+        Spacer(Modifier.height(12.dp))
+        val (tracks, retryTracks) = rememberLoad("instyle", sel.id, cache = "home") { HomeData.tracksInStyle(sel.id) }
+        Box(Modifier.heightIn(min = 200.dp)) {
+            androidx.compose.animation.Crossfade(tracks, label = "instyle") { t ->
+                Shelf(t, retryTracks) { found ->
+                    if (found.isEmpty()) ShelfNote("Похожих исполнителей не нашлось")
+                    else {
+                        val state = rememberLazyListState()
+                        LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state), contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            itemsIndexed(found, key = { _, x -> x.id }) { i, x -> Tile(x.fullTitle, x.artistLine, x.coverUri, size = 140.dp) { app.player.play(found, i) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StyleChip(artist: Artist, on: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        Modifier.pressScale(interaction, 0.95f).clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = if (on) 0.16f else 0.06f))
+            .clickable(interaction, androidx.compose.material3.ripple(), onClick = onClick).semantics { role = Role.Button }
+            .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Cover(artist.coverUri, 26.dp, round = true, fallback = androidx.compose.material.icons.Icons.Filled.Person)
+        Spacer(Modifier.width(7.dp))
+        Text(artist.name, fontSize = 14.sp, maxLines = 1, color = if (on) Color.White else Muted,
+            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 

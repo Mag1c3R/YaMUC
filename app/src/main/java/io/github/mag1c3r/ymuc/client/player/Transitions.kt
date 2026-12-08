@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 enum class Transition(val title: String, val subtitle: String) {
     NONE("Без перехода", "Следующий трек начинается, когда закончится этот"),
     CROSSFADE("Кроссфейд", "Конец трека плавно перетекает в начало следующего, 6 секунд"),
-    AUTOMIX("Автомикс (бета)", "Как у диджея: темп плавно подходит к темпу следующего трека, биты сводятся, вступление ложится под конец, на сильную долю меняется бас"),
+    AUTOMIX("Автомикс", "Как у диджея: темп плавно подходит к темпу следующего трека, биты сводятся, вступление ложится под конец, на сильную долю меняется бас"),
 }
 
 /** The chosen transition (kept in settings) and what the mixer is doing now, for the player screen. */

@@ -78,6 +78,45 @@ class Features(
     var chroma = FloatArray(0)
     /** How sure a classifier is of a voice, one a second; empty: not listened for (the voice rules are off). */
     var voice = FloatArray(0)
+    /** Where the music changes far more than usual (a new section: verse, chorus, drop), ms on the track. */
+    var sections: List<Double> = emptyList()
+    /** The last moment with audible sound, ms: what follows is dead air. */
+    var lastSoundMs = 0L
+    /** Beats in a bar: 4, or 3 when the bass clearly repeats every three beats (a waltz). And how the bass on the
+     *  beats repeats every 2, 3 and 4 beats (correlations), for the log. */
+    var meter = 4
+    var accents = DoubleArray(3)
+    /** How loud each second from [heardFromMs] is, dB against the loud parts. */
+    var levels = FloatArray(0)
+
+    /** How loud [a]…[b] ms is on average, dB against the loud parts; null outside what was heard. */
+    fun level(a: Double, b: Double): Double? {
+        val i = kotlin.math.floor((a - heardFromMs) / 1000).toInt().coerceAtLeast(0)
+        val j = kotlin.math.ceil((b - heardFromMs) / 1000).toInt().coerceAtMost(levels.size)
+        if (j <= i) return null
+        var sum = 0.0; for (k in i until j) sum += levels[k]
+        return sum / (j - i)
+    }
+
+    /** Where the beat comes back after the last run of skipped beats in [a]…[b] ms (a whole bar of grid beats with no
+     *  hit: a break, or the tempo wandering off the grid); null when the beat holds all through. */
+    fun skips(a: Double, b: Double): Double? {
+        if (!hasGrid || onset.isEmpty()) return null
+        val lo = maxOf(a, heardFromMs.toDouble()); val hi = minOf(b, heardToMs)
+        val i0 = ((lo - heardFromMs) / hopMs).roundToInt(); val i1 = ((hi - heardFromMs) / hopMs).roundToInt()
+        if (i1 - i0 <= 8) return null
+        var mean = 0f; for (i in i0 until i1) mean += onset[i]; mean /= (i1 - i0)
+        val w = maxOf(1, (35 / hopMs).roundToInt())
+        var run = 0; var back: Double? = null; var t = beatAtOrAfter(lo)
+        while (t < hi) {
+            val c = ((t - heardFromMs) / hopMs).roundToInt()
+            var m = 0f
+            for (j in maxOf(0, c - w)..minOf(onset.size - 1, c + w)) m = maxOf(m, onset[j])
+            if (m >= 1.5f * mean) run = 0 else { run++; if (run >= 4) back = t + beatMs }
+            t += beatMs
+        }
+        return back
+    }
 
     /** The notes of [a]…[b] ms on the track, summed; null outside what was heard. */
     fun notes(a: Double, b: Double): FloatArray? {
@@ -102,6 +141,30 @@ class Features(
     fun barAtOrAfter(ms: Double): Double = if (!hasGrid) ms else downbeatMs + Math.ceil((ms - downbeatMs - 30) / barMs) * barMs
     /** The first beat at or after [ms]. */
     fun beatAtOrAfter(ms: Double): Double = if (!hasGrid) ms else downbeatMs + Math.ceil((ms - downbeatMs - 30) / beatMs) * beatMs
+    /** How steadily the beat holds over [a]…[b]: the share of the grid's beats that land on a hit (an onset well above
+     *  the average there, within 35 ms). Null with no grid or under 8 beats heard. A low share: beats skipped or the
+     *  tempo wandering, so a long beatmatched overlap would drift. */
+    fun beatFit(a: Double, b: Double): Double? {
+        if (!hasGrid || onset.isEmpty()) return null
+        val lo = maxOf(a, heardFromMs.toDouble()); val hi = minOf(b, heardToMs)
+        val i0 = ((lo - heardFromMs) / hopMs).roundToInt(); val i1 = ((hi - heardFromMs) / hopMs).roundToInt()
+        if (i1 - i0 <= 8) return null
+        var mean = 0f; for (i in i0 until i1) mean += onset[i]; mean /= (i1 - i0)
+        val w = maxOf(1, (35 / hopMs).roundToInt())
+        var n = 0; var hits = 0; var t = beatAtOrAfter(lo)
+        while (t < hi) {
+            val c = ((t - heardFromMs) / hopMs).roundToInt()
+            var m = 0f
+            for (j in maxOf(0, c - w)..minOf(onset.size - 1, c + w)) m = maxOf(m, onset[j])
+            n++; if (m >= 1.5f * mean) hits++
+            t += beatMs
+        }
+        return if (n >= 8) hits.toDouble() / n else null
+    }
+    /** The first section change at least [minBars] bars after [ms], if any. */
+    fun sectionAfter(ms: Double, minBars: Double): Double? = sections.firstOrNull { it >= ms + minBars * 4 * beatMs - 30 }
+    /** The last section change at or before [ms], if any. */
+    fun sectionAtOrBefore(ms: Double): Double? = sections.lastOrNull { it <= ms + 30 }
 }
 
 /** Where a whole track's beats hit, for the screen to pulse with: 0…1 per hop, jumping on each kick and dying away. */
@@ -128,7 +191,7 @@ object Analyzer {
             it.voice = Voice.voice(app, env.kept, env.keptCount, env.keptRate)
             Log.i("YMUC", "automix: $id voice ${it.voice.joinToString("") { v -> if (v >= 0.5f) "V" else if (v >= 0.2f) "v" else "." }}")
             Log.i("YMUC", "automix: $id ${fromMs / 1000}-${toMs / 1000}s bpm=${"%.1f".format(it.bpm)} conf=${"%.2f".format(it.confidence)} " +
-                "steady=${it.steady} sound=${it.firstSoundMs} body=${it.bodyStartMs}-${it.bodyEndMs} intro=${"%.0f".format(it.introDb)}dB " +
+                "steady=${it.steady} meter=${it.meter}/4 sound=${it.firstSoundMs} body=${it.bodyStartMs}-${it.bodyEndMs} intro=${"%.0f".format(it.introDb)}dB " +
                 "in ${SystemClock.elapsedRealtime() - started}ms")
         }
     }
@@ -353,6 +416,7 @@ object Analyzer {
             val (period, conf) = if (steady || pBody <= 0) pAll to cAll else pBody to cBody
 
             var beatMs = 0.0; var bpm = 0.0; var downMs = 0.0
+            var meter = 4; var accents = DoubleArray(3)
             if (period > 0) {
                 // Beat phase: the comb along the onsets that collects the most.
                 var bestPhase = 0; var phaseScore = Double.NEGATIVE_INFINITY
@@ -371,10 +435,28 @@ object Analyzer {
                 beatMs = period * hopMs; bpm = 60_000 / beatMs
                 downMs = startMs + (bestPhase + bestBar * period) * hopMs
                 if (conf < 0.06) beatMs = 0.0
+                // Time signature: the bass on every beat, and how it repeats every 2, 3 and 4 beats. In 4/4 the kick
+                // comes back every 2 or 4 beats; a waltz's bass every 3, and much more than every 2 or 4. Same as iOS.
+                val acc = ArrayList<Double>()
+                var bt = bestPhase.toDouble()
+                while (bt < count) {
+                    val c = bt.roundToInt(); var m = 0f
+                    for (j in max(0, c - 2)..min(count - 1, c + 2)) m = max(m, bass[j])
+                    acc += ln((m + floor).toDouble()); bt += period
+                }
+                if (acc.size >= 32) {
+                    // Against the 12 beats around each (a loud chorus or a quiet verse is not an accent).
+                    val a = acc.indices.map { k -> var sum = 0.0; val lo = max(0, k - 6); val hi = min(acc.size - 1, k + 6); for (j in lo..hi) sum += acc[j]; acc[k] - sum / (hi - lo + 1) }
+                    val zero = a.sumOf { it * it }
+                    fun r(l: Int): Double { if (zero <= 0) return 0.0; var x = 0.0; for (k in 0 until a.size - l) x += a[k] * a[k + l]; return x / zero }
+                    accents = doubleArrayOf(r(2), r(3), r(4))
+                    if (accents[1] > 0.4 && accents[1] > accents[0] + 0.2 && accents[1] > accents[2] + 0.2) meter = 3
+                }
             }
             // Phrases: music changes every 8 bars (a new verse, the drop, the outro). Of the 8 ways to lay an 8-bar grid
             // on the bars, the one whose lines fall where the loudness and the bass change most.
             var phraseMs = downMs; var phraseSure = 0.0
+            val sections = ArrayList<Double>()
             if (beatMs > 0) {
                 val barH = 4 * period
                 val d0 = hopAt(downMs).let { it - Math.floor(it / barH) * barH }
@@ -390,6 +472,12 @@ object Analyzer {
                     for (b in 2 until nb - 1) nov[b] = abs((e[b] + e[b + 1]) - (e[b - 1] + e[b - 2])) / 2 + 0.5 * abs((l[b] + l[b + 1]) - (l[b - 1] + l[b - 2])) / 2
                     val sums = DoubleArray(8); val ns = IntArray(8)
                     for (b in 2 until nb - 1) { sums[b % 8] += nov[b]; ns[b % 8]++ }
+                    // Sections: bars where the music changes far more than usual (a local peak, 1σ above the mean).
+                    val nm = nov.sum() / maxOf(1, nb - 3)
+                    var vs = 0.0; for (b in 2 until nb - 1) vs += (nov[b] - nm) * (nov[b] - nm)
+                    val nsd = kotlin.math.sqrt(vs / maxOf(1, nb - 3))
+                    for (b in 2 until nb - 1) if (nov[b] > nm + nsd && nov[b] >= nov[b - 1] && nov[b] >= (if (b + 1 < nb) nov[b + 1] else 0.0))
+                        sections += startMs + (d0 + b * barH) * hopMs
                     val avg = DoubleArray(8) { if (ns[it] > 0) sums[it] / ns[it] else 0.0 }
                     val k = avg.indices.maxBy { avg[it] }
                     val mean = avg.average()
@@ -398,8 +486,14 @@ object Analyzer {
                 }
             }
             fun ms(i: Int) = startMs + (i * hopMs).toLong()
+            val last = instant.indexOfLast { it > ref - 30 }.let { if (it < 0) count - 1 else it }
             return Features(beatMs, downMs, bpm, conf, ms(first), ms(bodyEnd), ms(bodyStart), steady && beatMs > 0, introDb,
-                phraseMs, phraseSure, ref, FloatArray(count) { onset[it].toFloat() }, hopMs)
+                phraseMs, phraseSure, ref, FloatArray(count) { onset[it].toFloat() }, hopMs).also {
+                it.sections = sections; it.lastSoundMs = ms(last)
+                it.meter = if (beatMs > 0) meter else 4; it.accents = accents
+                // A second's level, every second (the smoothing runs over the second before each point).
+                it.levels = FloatArray((count * hopMs / 1000).toInt()) { s -> (db[(((s + 1) * 1000.0 / hopMs).roundToInt() - 1).coerceIn(0, count - 1)] - ref).toFloat() }
+            }
         }
     }
 }

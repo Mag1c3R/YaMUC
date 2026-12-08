@@ -23,6 +23,8 @@ data class Track(
     val peakDb: Double? = null,
     /** Where Yandex says the track starts to fade out, seconds. */
     val fadeOutS: Double? = null,
+    /** The album's genre on Yandex («pop», «rusrap», «electronics»…): how the automix mixes the track. */
+    val genre: String? = null,
 ) {
     val fullTitle: String get() = if (version.isNullOrBlank()) title else "$title ($version)"
     val artistLine: String get() = artists.joinToString(", ") { it.name }.ifEmpty { "Неизвестный исполнитель" }
@@ -33,7 +35,7 @@ data class Track(
         .put("artists", JSONArray().apply { artists.forEach { put(JSONObject().put("id", it.id).put("name", it.name)) } })
         .put("coverUri", coverUri).put("durationMs", durationMs).put("available", available)
         .put("inBase", inBase).put("explicit", explicit)
-        .apply { lufs?.let { put("lufs", it) }; peakDb?.let { put("peakDb", it) }; fadeOutS?.let { put("fadeOutS", it) } }
+        .apply { lufs?.let { put("lufs", it) }; peakDb?.let { put("peakDb", it) }; fadeOutS?.let { put("fadeOutS", it) }; genre?.let { put("genre", it) } }
 
     companion object {
         fun fromStored(o: JSONObject): Track? {
@@ -46,7 +48,7 @@ data class Track(
                 o.optString("coverUri").ifEmpty { null }.takeIf { it != "null" }, o.optLong("durationMs"),
                 o.optBoolean("available", true), o.optBoolean("inBase"), o.optBoolean("explicit"),
                 o.optDouble("lufs").takeIf { !it.isNaN() }, o.optDouble("peakDb").takeIf { !it.isNaN() },
-                o.optDouble("fadeOutS").takeIf { !it.isNaN() })
+                o.optDouble("fadeOutS").takeIf { !it.isNaN() }, o.optString("genre").ifEmpty { null })
         }
     }
 }

@@ -69,6 +69,69 @@ class Mixer(
     private val playerListeners: List<Player.Listener>,
 ) {
     private enum class Style(val label: String) { FADE("Кроссфейд"), BLEND("Сведение по полосам"), DJ("Фильтр и эхо") }
+    /** The DJ cut's effect on the playing track's last bars: an echo, a beat repeat (a roll), a tape stop or a gate. */
+    private enum class Fx(val log: String, val label: String) {
+        ECHO("echo", "Фильтр и эхо"), REPEATER("repeater", "Фильтр и повтор"), TAPE_STOP("tapeStop", "Остановка ленты"), GATE("gate", "Фильтр и гейт")
+    }
+
+    /** The kind of music, from the album's genre on Yandex: how long a blend it takes and which DJ effect suits it.
+     *  Dance music mixes over long phrases, rap over a few bars (or a cut), pop in between; rock, acoustic and
+     *  classical music is not beatmatched at all. Same as the iOS app's. */
+    private enum class GenreClass(val log: String, val leads: List<Int>, val fullBars: Double) {
+        // Leads in bars before the swap, longest first (with the tail after the swap, a dance blend runs 19–28 bars,
+        // rap 6–10, the rest 10–19), and the overlap that scores full marks. In order: the stricter first.
+        ACOUSTIC("acoustic", listOf(16, 8), 16.0), HIPHOP("hiphop", listOf(8, 4), 6.0), POP("pop", listOf(16, 8), 16.0), DANCE("dance", listOf(24, 16), 28.0);
+        companion object {
+            fun of(genre: String?): GenreClass? {
+                val g = genre?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+                fun has(w: List<String>) = w.any { g.contains(it) }
+                return when {
+                    has(listOf("rock", "metal", "punk", "alternative", "classical", "jazz", "folk", "bard", "blues", "country", "soundtrack", "acoustic", "ambient", "romance", "newage")) -> ACOUSTIC
+                    has(listOf("rap", "hip", "trap", "phonk", "grime", "drill")) -> HIPHOP
+                    has(listOf("dance", "electr", "house", "techno", "trance", "dnb", "drum", "bass", "dubstep", "edm", "club", "disco", "breakbeat", "garage", "idm")) -> DANCE
+                    else -> POP
+                }
+            }
+            /** For a pair: the stricter of the two known kinds (pop when neither is known). */
+            fun pair(a: String?, b: String?): GenreClass = listOfNotNull(of(a), of(b)).minOrNull() ?: POP
+        }
+    }
+
+    /** How a mix is styled for the music. A blend: dance music with the filter build before the swap, rap with a short
+     *  build and an echo thrown on the swap, pop with a light echo. A crossfade: plain, or filtered (this track thins
+     *  out from the bottom while the next one's bass waits for the middle). Same as iOS. */
+    private enum class Flavor(val log: String) { PLAIN("plain"), FILTERED("filtered"), DANCE("dance"), HIPHOP("hiphop"), POP("pop") }
+
+    /** How well two genres go together, 0…1, on a tree of families: the same genre 1, the same family (rap and R&B,
+     *  house and techno) 0.85, neighbouring families (pop and dance, pop and rap, rap and dance) 0.6–0.65, pop and
+     *  rock 0.5, the rest less; unknown 0.75. Below 0.4 two tracks are not blended. Same as iOS. */
+    private object GenreTree {
+        enum class Family { ACOUSTIC, ROCK, URBAN, ELECTRONIC, POP }
+        fun family(genre: String?): Family? {
+            val g = genre?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            fun has(w: List<String>) = w.any { g.contains(it) }
+            return when {
+                has(listOf("classical", "jazz", "folk", "bard", "blues", "country", "soundtrack", "acoustic", "ambient", "romance", "newage", "lounge")) -> Family.ACOUSTIC
+                has(listOf("rock", "metal", "punk", "alternative", "grunge", "emo")) -> Family.ROCK
+                has(listOf("rap", "hip", "trap", "phonk", "grime", "drill", "rnb", "soul", "funk")) -> Family.URBAN
+                has(listOf("dance", "electr", "house", "techno", "trance", "dnb", "drum", "bass", "dubstep", "edm", "club", "disco", "breakbeat", "garage", "idm")) -> Family.ELECTRONIC
+                else -> Family.POP
+            }
+        }
+        fun compat(a: String?, b: String?): Double {
+            val fa = family(a) ?: return 0.75; val fb = family(b) ?: return 0.75
+            if (a?.lowercase() == b?.lowercase()) return 1.0
+            if (fa == fb) return 0.85
+            val pair = setOf(fa, fb)
+            return when (pair) {
+                setOf(Family.POP, Family.ELECTRONIC), setOf(Family.POP, Family.URBAN) -> 0.65
+                setOf(Family.URBAN, Family.ELECTRONIC) -> 0.6
+                setOf(Family.ROCK, Family.ACOUSTIC), setOf(Family.POP, Family.ROCK) -> 0.5
+                setOf(Family.POP, Family.ACOUSTIC) -> 0.45
+                else -> 0.3
+            }
+        }
+    }
 
     private class Plan(
         val current: String, val next: String, val nextIndex: Int, val kind: Transition, val durationMs: Long,
@@ -84,13 +147,28 @@ class Mixer(
         val midFrom: Long = 0, val midTo: Long = 0,
         /** The next track's level and this one's during the mix, dB, so that both sound as loud. */
         val trimIn: Float = 0f, val trimOut: Float = 0f,
+        /** The DJ cut's effect, and how this track's level falls in a crossfade (under 1: held up, it fades on its own). */
+        val fx: Fx = Fx.ECHO, val fadeShape: Float = 1f,
+        /** How the mix is styled for the music (see [Flavor]), the echo's delay, and where this track's voice is turned
+         *  down while both sing (its mids, −8 dB), on the playing track. */
+        val flavor: Flavor = Flavor.PLAIN, val echoMs: Double = 500.0, val duckFrom: Long = 0, val duckTo: Long = 0,
     ) {
-        /** The tempo glides from this track's to the next one's between the mix start and the swap, both decks
-         *  locked together: (this track's speed, the next one's) at [pos]. Before and after, nothing changes. */
+        val label get() = if (style == Style.DJ) fx.label else style.label
+        /** The tempo glides from this track's to the next one's, both decks locked together: (this track's speed, the
+         *  next one's) at [pos]. The two meet halfway at the swap: this track goes half the way over the lead, the next
+         *  one the rest after the swap, so neither is stretched much while it is the one heard. Same as iOS. */
         fun speeds(pos: Long): Pair<Float, Float> {
-            val t = ((pos - start).toFloat() / (swap - start).coerceAtLeast(1)).coerceIn(0f, 1f)
-            val o = 1f + (outSpeed - 1f) * t * t * (3 - 2 * t)
+            fun ease(x: Float): Float { val t = x.coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
+            val mid = sqrt(outSpeed)
+            val o = if (pos < swap) 1f + (mid - 1f) * ease((pos - start).toFloat() / (swap - start).coerceAtLeast(1))
+                    else mid + (outSpeed - mid) * ease((pos - swap).toFloat() / (end - swap).coerceAtLeast(1))
             return o to o * rate
+        }
+        /** This track's voice while both sing: 1, or down to 0.4 (−8 dB) with half-second ramps. */
+        fun duck(pos: Long): Float {
+            if (duckTo <= duckFrom) return 1f
+            val x = minOf((pos - duckFrom) / 500f, (duckTo - pos) / 500f).coerceIn(0f, 1f)
+            return 1f - 0.6f * x
         }
         val length get() = (end - start).coerceAtLeast(1)
         /** The next track's position when the mix ends. */
@@ -102,6 +180,25 @@ class Mixer(
         const val MAX_STRETCH = 0.08
         /** A blend below this score is not worth it: a DJ cut instead. */
         const val CONFIDENCE_MIN = 0.55
+
+        /** An echo's delay for a beat of [beatMs]: the beat, halved or doubled into 250…600 ms. */
+        fun echo(beatMs: Double): Double {
+            if (beatMs <= 0) return 500.0
+            var e = beatMs; while (e > 600) e /= 2; while (e < 250) e *= 2
+            return e
+        }
+
+        /** A number in 0..<1 fixed by the pair of tracks (FNV-1a, then splitmix64): the same pair always mixes the same
+         *  way (and on iOS too), different pairs differently. */
+        fun seed(a: String, b: String, salt: String): Double {
+            var h = 0xcbf29ce484222325uL
+            for (c in "$a>$b#$salt".toByteArray(Charsets.UTF_8)) { h = h xor c.toUByte().toULong(); h *= 0x100000001b3uL }
+            var z = h + 0x9e3779b97f4a7c15uL
+            z = (z xor (z shr 30)) * 0xbf58476d1ce4e5b9uL
+            z = (z xor (z shr 27)) * 0x94d049bb133111ebuL
+            z = z xor (z shr 31)
+            return (z shr 11).toDouble() / 9007199254740992.0
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -230,8 +327,10 @@ class Mixer(
                 val end = duration - 250
                 Plan(current, next, nextIndex, kind, duration, end - 6000, end - 3000, end, 0, end - 6000, 1f, 0.0, false, Style.FADE)
             } else withContext(Dispatchers.IO) {
-                val out = Analyzer.analyze(app, current, duration - 90_000, duration, ending = true)
-                val inn = Analyzer.analyze(app, next, 0, 75_000, ending = false)
+                // Dance music blends over up to 28 bars: more of both is heard.
+                val long = GenreClass.pair(app.track(current)?.genre, app.track(next)?.genre) == GenreClass.DANCE
+                val out = Analyzer.analyze(app, current, duration - (if (long) 130_000 else 90_000), duration, ending = true)
+                val inn = Analyzer.analyze(app, next, 0, if (long) 110_000 else 75_000, ending = false)
                 automix(current, next, nextIndex, duration, out, inn)
             }
             if (planningFor == key) { plan = made; planningFor = null; if (plans.size > 20) plans.clear(); plans[key] = made }
@@ -241,30 +340,73 @@ class Mixer(
     private fun automix(current: String, next: String, nextIndex: Int, duration: Long, out: Features?, inn: Features?): Plan {
         val outT = app.track(current); val inT = app.track(next)
         val (trimIn, trimOut) = loudness(outT, inT, out, inn)
+        val cls = GenreClass.pair(outT?.genre, inT?.genre)
+        val outCls = GenreClass.of(outT?.genre) ?: GenreClass.POP
+        // The DJ cut's effect follows this track's music: a roll for dance music, a tape stop for rap, an echo or a
+        // gate in time (fixed by the pair) for the rest.
+        val fx = when (outCls) {
+            GenreClass.DANCE -> Fx.REPEATER
+            GenreClass.HIPHOP -> Fx.TAPE_STOP
+            else -> if (seed(current, next, "fx") < 0.5) Fx.GATE else Fx.ECHO
+        }
+        val genreFit = GenreTree.compat(outT?.genre, inT?.genre)
+        val genreNote = "genre ${outT?.genre ?: "-"}/${inT?.genre ?: "-"} → ${cls.log}, fit ${"%.2f".format(genreFit)}"
+        // Where both sing over each other (in steps of half a second, on this track): this one's voice goes down there.
+        // [inTime] maps this track's time to the next one's.
+        fun duckWindow(a: Double, b: Double, inTime: (Double) -> Double): Pair<Double, Double>? {
+            val o = out ?: return null; val i = inn ?: return null
+            var from: Double? = null; var to = 0.0; var p = a
+            while (p < b) { if (o.voiced(p) && i.voiced(inTime(p))) { if (from == null) from = p; to = minOf(b, p + 1000) }; p += 500.0 }
+            if (from == null || to - from < 1000) return null
+            return maxOf(a, from - 500) to to
+        }
+        fun duckNote(w: Pair<Double, Double>?) = w?.let { "${it.first.toLong()}-${it.second.toLong()}" } ?: "none"
         // The tempo ratio, or of its double or half, whichever is nearest (a 70 BPM track mixes with a 140 one). The
         // playing track rides to the next one's tempo; past ±8 % that would be heard, so then no blend at all.
         val ratio0 = if (out != null && inn != null && out.bpm > 0 && inn.bpm > 0)
             listOf(1.0, 2.0, 0.5).map { out.bpm / (inn.bpm * it) }.minBy { abs(ln(it)) } else 1.0
         val stretchOk = out != null && inn != null && out.bpm > 0 && inn.bpm > 0 && abs(ln(ratio0)) <= ln(1 + MAX_STRETCH)
         // Where this track's music ends: its loud part, or where Yandex says it starts to fade.
-        val fadeAt = outT?.fadeOutS?.let { (it * 1000).toLong() }?.takeIf { it > duration / 2 && it < duration }
+        // Trusted only if the file is as long as Yandex says (within 3 s): else its times may not be this file's.
+        val durationSure = outT == null || outT.durationMs <= 0 || abs(outT.durationMs - duration) <= 3000
+        val fadeAt = if (!durationSure) null else outT?.fadeOutS?.let { (it * 1000).toLong() }?.takeIf { it > duration / 2 && it < duration }
         val outEnd = minOf(out?.bodyEndMs ?: (duration - 4000), fadeAt ?: duration, duration - 1000)
+        // The last sound of the track: what follows is dead air, cut off.
+        val lastSound = minOf(duration - 300, out?.let { if (it.lastSoundMs > duration / 2) it.lastSoundMs + 300 else duration } ?: duration)
+        // The track ends on its own: Yandex's fade-out, or a quiet tail of 3 s or more after the loud part.
+        val natural: Long? = fadeAt ?: out?.let { if (it.lastSoundMs - it.bodyEndMs >= 3000) it.bodyEndMs else null }
         val earliest = maxOf(duration / 3, 20_000L)
 
-        // Without any beat: an 8-second equal-power crossfade where the music ends, tempos untouched.
+        // A smart crossfade, without any beat: where the track fades on its own, the next one comes in under its fade
+        // (6–12 s, this one's level held up, its own fade does the rest); a track that ends loud gives 6 s under its
+        // last sound. The silence at its end and at the next one's start is skipped. Tempos untouched.
         fun fade(why: String): Plan {
-            val end = minOf(outEnd, duration - 300); val start = end - 8000
+            var start: Long; val end: Long; var shape = 1f
+            if (natural != null && lastSound - natural >= 3000) {
+                end = minOf(lastSound, natural + 12_000); start = minOf(natural, end - 6000); shape = 0.5f
+            } else {
+                end = lastSound; start = end - 6000
+            }
+            start = maxOf(start, minOf(earliest, end - 4000))
             val nextStart = ((inn?.firstSoundMs ?: 0L) - 100).coerceAtLeast(0)
-            Log.i("YMUC", "automix plan: $current→$next FADE ${start}-${end} (8 s) next from $nextStart, trim in ${"%.1f".format(trimIn)} dB — $why")
-            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, start, start + 4000, end, nextStart, start, 1f, out?.beatMs ?: 500.0,
-                false, Style.FADE, trimIn = trimIn)
+            // Plain for acoustic music; the rest is filtered: this track thins out while the next one's bass waits.
+            val flavor = if (cls == GenreClass.ACOUSTIC) Flavor.PLAIN else Flavor.FILTERED
+            val duck = duckWindow(start.toDouble(), end.toDouble()) { nextStart + (it - start) }
+            Log.i("YMUC", "automix plan: $current→$next FADE $start-$end (${"%.1f".format((end - start) / 1000.0)} s, ${if (shape < 1f) "under its own fade" else "loud ending"}) " +
+                "dead air cut at $lastSound of $duration next from $nextStart, trim in ${"%.1f".format(trimIn)} dB, ${flavor.log}, voice duck ${duckNote(duck)}; $genreNote — $why")
+            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, start, (start + end) / 2, end, nextStart, start, 1f, out?.beatMs ?: 500.0,
+                false, Style.FADE, trimIn = trimIn, fadeShape = shape, flavor = flavor,
+                duckFrom = duck?.first?.toLong() ?: 0, duckTo = duck?.second?.toLong() ?: 0)
         }
-        // When no blend fits: a DJ cut on a phrase. This track is thinned out by a filter over its last 4 bars and
-        // echoes out on the last one; on the phrase start its sound stops and the echo rings on, while the next track
-        // comes in on a downbeat at full strength. Each plays at its own tempo, so they never have to agree.
+        // When no blend fits: a DJ cut on a phrase. This track is thinned out by a filter over its last 4 bars and its
+        // effect takes the end; on the phrase start its sound stops, while the next track comes in on a downbeat at
+        // full strength. Each plays at its own tempo, so they never have to agree. Pop that ends on its own fades
+        // instead; rock and acoustic music always does.
         fun fallback(why: String, best: Double? = null): Plan {
             val o = out
             if (o == null || !o.hasGrid) return fade(why)
+            if (cls == GenreClass.ACOUSTIC) return fade("${cls.log} music is not cut; $why")
+            if (cls == GenreClass.POP && natural != null) return fade("it ends on its own; $why")
             val bar = 4 * o.beatMs
             val sure = o.phraseSure >= 0.15
             val unit = if (sure) 8 * bar else 4 * bar
@@ -280,7 +422,8 @@ class Mixer(
             if (x - 4 * bar < earliest) return fade(why)
             val end = minOf(x + 2 * bar, duration - 300.0)
             val i = inn
-            val drop = i != null && i.hasGrid && i.bodyStartMs - i.firstSoundMs <= 16_000
+            // Its drop when it comes soon (dance music skips a longer intro too), else its first downbeat.
+            val drop = i != null && i.hasGrid && (i.bodyStartMs - i.firstSoundMs <= 16_000 || (GenreClass.of(inT?.genre) == GenreClass.DANCE && i.bodyStartMs <= 48_000))
             val nextStart = when {
                 i == null -> 0.0
                 !i.hasGrid -> maxOf(0.0, i.firstSoundMs - 50.0)
@@ -288,36 +431,69 @@ class Mixer(
                 drop -> maxOf(i.firstSoundMs.toDouble(), i.downbeatMs + Math.round((i.bodyStartMs - i.downbeatMs) / i.beatMs) * i.beatMs)
                 else -> i.barAtOrAfter(i.firstSoundMs.toDouble())
             }
-            Log.i("YMUC", "automix plan: $current→$next DJ cut ${x.toLong()} (filter from ${(x - 4 * bar).toLong()}, echo out to ${end.toLong()}) " +
+            Log.i("YMUC", "automix plan: $current→$next DJ cut ${x.toLong()} (filter from ${(x - 4 * bar).toLong()}, ${fx.log} out to ${end.toLong()}) " +
                 "phrase ${o.onPhrase(x)}, try $shift, voice at cut ${o.voiced(x - 600) || o.voiced(x + 300)}; next from ${nextStart.toLong()} " +
-                "(${if (drop) "its drop" else "first downbeat"}), trim in ${"%.1f".format(trimIn)} dB — $why${best?.let { " (best blend ${"%.2f".format(it)})" } ?: ""}")
+                "(${if (drop) "its drop" else "first downbeat"}), trim in ${"%.1f".format(trimIn)} dB; $genreNote — $why${best?.let { " (best blend ${"%.2f".format(it)})" } ?: ""}")
             return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, (x - 4 * bar).toLong(), x.toLong(), end.toLong(), nextStart.toLong(),
-                x.toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn)
+                x.toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn, fx = fx)
         }
+        if (cls == GenreClass.ACOUSTIC) return fade("${cls.log} music is not beatmatched")
         if (out == null || inn == null) return fallback("not analysed")
         if (!stretchOk) return fallback("tempo ${"%.1f".format(out.bpm)}/${"%.1f".format(inn.bpm)} is more than ±8 % apart")
         if (!out.hasGrid || !inn.hasGrid) return fallback("no beat grid")
         val o = out; val i = inn
+        // Time signatures: a waltz is not beatmatched (its bars are not this grid's), nor with a 4/4 track.
+        val meterNote = "meter ${o.meter}/4 (${o.accents.joinToString("/") { "%.2f".format(it) }}) and ${i.meter}/4 (${i.accents.joinToString("/") { "%.2f".format(it) }})"
+        if (o.meter != 4 || i.meter != 4) return fade("time signature: $meterNote")
+        if (genreFit < 0.4) return fallback("genres too far apart (${"%.2f".format(genreFit)})")
 
         val beat = o.beatMs; val bar = 4 * beat; val phrase = 8 * bar
         val first = i.firstSoundMs.toDouble()
+        // A short track is not eaten up by its transitions: an overlap takes at most a quarter of either track.
+        val nextD = inT?.durationMs?.takeIf { it > 0 } ?: duration
+        val maxLen = 0.25 * minOf(duration, nextD)
         val drop = maxOf(first, i.nearestBar(i.bodyStartMs.toDouble()))
+        val nbar = 4 * i.beatMs
         // The swap (the basses change places) goes on the last phrase start before the end of the music.
         val swap0 = if (o.phraseSure >= 0.15) o.phraseAtOrBefore(outEnd.toDouble()) else o.barAtOrBefore(outEnd.toDouble())
+        // How steadily both beats hold where they would overlap: a shaky one gets the shortest blend, an unsteady one
+        // none (the beats would drift apart).
+        val fits = listOf(o.beatFit(swap0 - 32 * bar, swap0), i.beatFit(drop, drop + 32 * nbar))
+        val fit = fits.filterNotNull().minOrNull()
+        val fitNote = "beat fit ${fits.joinToString("/") { f -> f?.let { "%.2f".format(it) } ?: "-" }}"
+        if (fit != null && fit < 0.45) return fallback("unsteady beat ($fitNote)")
+        val leads = if ((fit ?: 1.0) < 0.65) listOf(cls.leads.last()) else cls.leads
+
+        // Where the basses may swap: the last phrase start before the end of the music (or up to two phrases
+        // earlier), and the last section change if it is elsewhere.
+        class Swap(val at: Double, val shift: Int, val section: Boolean)
+        val swaps = (0..2).map { Swap(swap0 - it * phrase, it, false) }.toMutableList()
+        o.sectionAtOrBefore(outEnd.toDouble())?.let { s -> if (s > earliest && swaps.none { abs(it.at - s) < bar - 50 }) swaps += Swap(s, 0, true) }
+        // Where the next track lands on the swap: its drop, a phrase either side, and its first section change past
+        // its opening bars.
+        class Anchor(val at: Double, val section: Boolean)
+        val anchors = ArrayList<Anchor>()
+        i.sectionAfter(first, 4.0)?.let { if (it < i.heardToMs - 8000) anchors += Anchor(it, true) }
+        for (a in listOf(drop, drop + 8 * nbar, drop - 8 * nbar)) if (a >= first && anchors.none { abs(it.at - a) < 50 }) anchors += Anchor(a, false)
 
         class Cand(val shift: Int, val lead: Int, val start: Double, val swap: Double, val end: Double, var nextStart: Double, val hardMid: Boolean,
-                   val midFrom: Double, val midTo: Double, var rate: Double, val score: Double, val parts: String)
+                   val midFrom: Double, val midTo: Double, var rate: Double, val score: Double, val parts: String, val where: String)
         val cands = ArrayList<Cand>()
-        for (shift in 0..2) for (lead in listOf(16, 8)) {
-            val swap = swap0 - shift * phrase
+        // Bars cut short: a lead over a stretch where this track's beat drops out (a break, a wandering tempo) is not
+        // taken; only the shorter ones after it, if any.
+        val skipped = ArrayList<String>()
+        for (sw in swaps) for (lead in leads) {
+            val swap = sw.at; val shift = sw.shift
             val start = swap - lead * bar
-            if (start < earliest) continue
+            if (start < maxOf(earliest.toDouble(), o.heardFromMs.toDouble())) continue
+            val back = o.skips(start, swap - 2 * bar)
+            if (back != null) { skipped += "$lead bars to ${swap.toLong()} (beat back at ${back.toLong()})"; continue }
             val tail = maxOf(2, Math.round(lead * 0.15 / 0.85).toInt())
             val end = minOf(swap + tail * bar, duration - 300.0)
             val len = end - start
-            val nbar = 4 * i.beatMs
-            for (anchor in listOf(drop, drop + 8 * nbar, drop - 8 * nbar).filter { it >= first }.distinct()) {
-                var nextStart = anchor - (swap - start) * ratio0
+            if (len > maxLen) continue
+            for (anchor in anchors) {
+                var nextStart = anchor.at - (swap - start) * ratio0
                 if (nextStart < 0) nextStart += Math.ceil(-nextStart / nbar) * nbar
                 val landed = nextStart + (swap - start) * ratio0
                 fun inTime(p: Double) = nextStart + (p - start) * ratio0
@@ -329,52 +505,96 @@ class Mixer(
                     val tq = 1 - abs(ln(ratio0)) / ln(1 + MAX_STRETCH)
                     val t = (0.5 + 0.5 * tq) * (if (o.steady && i.steady) 1.0 else 0.6)
                     // Keys: only where both tracks' notes are heard together. A clean mid swap keeps them apart.
-                    val h = Listen.harmony(o.notes(start, swap), i.notes(inTime(start), inTime(swap)))
-                    val hs = if (hard) 0.75 else h?.let { ((it + 0.1) / 0.6).coerceIn(0.0, 1.0) } ?: 0.7
+                    // Keys that do not go together count for nothing where one of the two has hardly any notes
+                    // (drums, a spoken part): there is no clash to hear.
+                    val na = o.notes(start, swap); val nb = i.notes(inTime(start), inTime(swap))
+                    val h = Listen.harmony(na, nb)
+                    val flat = na != null && nb != null && (!Listen.tonal(na) || !Listen.tonal(nb))
+                    val hs = if (hard) 0.75 else h?.let { ((it + 0.1) / 0.6).coerceIn(0.0, 1.0) } ?: (if (flat) 0.9 else 0.7)
                     // Voices: seconds where both sing while both mids are up; with a clean swap, a line cut off at it.
                     var v = 0.0; var p = midFrom
                     if (!hard) while (p < midTo) { if (o.voiced(p) && i.voiced(inTime(p))) v += 0.5; p += 500.0 }
                     else { p = m - 1000; while (p < m + 1000) { if (o.voiced(p)) v += 0.25; if (i.voiced(inTime(p))) v += 0.25; p += 500.0 } }
                     val vs = 1 - minOf(1.0, v / 3)
-                    val ph = 0.5 * (if (o.onPhrase(swap)) 1.0 else 0.5) + 0.5 * (if (i.onPhrase(landed)) 1.0 else 0.5)
-                    val ov = (((end - start) / bar - 4) / 12).coerceIn(0.0, 1.0)
-                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov - 0.04 * shift
+                    // Phrases: the swap on this track's phrase (or section) and the next one landing on its own.
+                    val ph = 0.5 * (if (sw.section || o.onPhrase(swap)) 1.0 else 0.5) + 0.5 * (if (anchor.section || i.onPhrase(landed)) 1.0 else 0.5)
+                    val bars = (end - start) / bar
+                    val ov = if (cls == GenreClass.HIPHOP) (if (bars <= 10) 1.0 else 0.5) else ((bars - 4) / (cls.fullBars - 4)).coerceIn(0.0, 1.0)
+                    val sec = (if (sw.section) 0.03 else 0.0) + (if (anchor.section) 0.03 else 0.0)
+                    // Loudness trend: a mix where this track is already getting quieter (into its outro) is better than
+                    // one over a part still building up: up to ±0.04 for 6 dB down or up.
+                    val la = o.level(swap - 4 * bar, swap); val lb = o.level(start - 4 * bar, start)
+                    val trend = if (la != null && lb != null) la - lb else 0.0
+                    val tr = 0.04 * (-trend / 6).coerceIn(-1.0, 1.0)
+                    // A voice leading in: the next track sings while its mids are still down (only a hiss of it is heard
+                    // over this one): up to −0.08 for 4 s of it.
+                    var lv = 0.0
+                    run { var q = start; val upAt = if (hard) m - beat / 2 else midFrom; while (q < upAt) { if (i.voiced(inTime(q))) lv += 0.5; q += 500.0 } }
+                    val leadPen = 0.08 * minOf(1.0, lv / 4)
+                    // Genres: up to +0.03 for the same one, −0.01 for neighbouring families.
+                    val gs = 0.1 * (genreFit - 0.7)
+                    val score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * shift + tr - leadPen + gs
                     cands += Cand(shift, lead, start, swap, end, nextStart, hard, midFrom, midTo, ratio0, score,
                         "tempo ${"%.2f".format(t)} keys ${"%.2f".format(hs)}${h?.let { "(${"%.2f".format(it)})" } ?: "(-)"} voices ${"%.2f".format(vs)}(${v}s) " +
-                        "phrase ${"%.2f".format(ph)} overlap ${"%.2f".format(ov)}")
+                        "phrase ${"%.2f".format(ph)} overlap ${"%.2f".format(ov)} sections ${"%.2f".format(sec)} trend ${"%+.1f".format(trend)}dB(${"%+.2f".format(tr)}) " +
+                        "lead voice ${lv}s(-${"%.2f".format(leadPen)}) genre ${"%+.2f".format(gs)}",
+                        "${if (sw.section) "section" else "phrase"} swap, next on ${if (anchor.section) "its first section" else if (abs(anchor.at - drop) < 50) "its drop" else "a phrase by its drop"}")
                 }
             }
         }
-        if (cands.isEmpty()) return fallback("no room for 8 bars")
+        val skipNote = if (skipped.isEmpty()) "" else "; skipped beats cut: " + skipped.joinToString(", ")
+        if (cands.isEmpty()) return fallback("no room for ${leads.last()} bars$skipNote")
         cands.sortByDescending { it.score }
         // Beats checked: the onsets of both, laid on each other. Confirmed, any offset and slow drift are put right and
         // the drift must stay within 25 ms; too faint to tell (rap, vocals over little drums), the plan loses 0.10.
-        var chosen: Cand? = null; var syncNote = ""; var best = -1.0
-        for (c in cands.take(6)) {
-            if (c.score < CONFIDENCE_MIN || c.score <= best) break
+        // Of the plans that pass, one within 0.06 of the best is taken by a draw weighted to the better ones, fixed by
+        // the pair of tracks: the same two tracks always mix the same way (as on iOS), others not always alike.
+        class Ok(val c: Cand, val score: Double, val note: String, val sure: Boolean)
+        val ok = ArrayList<Ok>()
+        for (c in cands.take(8)) {
+            if (c.score < CONFIDENCE_MIN) break
+            val top = ok.maxOfOrNull { it.score }
+            if (top != null && c.score < top - 0.06) break
             val s = sync(o, i, c.start, c.swap, c.nextStart, c.rate, beat)
             if (!s.sure) {
                 val sc = c.score - 0.10
                 Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} beats unconfirmed (peak ${"%.1f".format(s.z)}σ), counts as ${"%.2f".format(sc)}")
-                if (sc >= CONFIDENCE_MIN && sc > best) { best = sc; chosen = c; syncNote = "beats unconfirmed (peak ${"%.1f".format(s.z)}σ), score ${"%.2f".format(sc)}" }
+                if (sc >= CONFIDENCE_MIN) ok += Ok(c, sc, "beats unconfirmed (peak ${"%.1f".format(s.z)}σ), score ${"%.2f".format(sc)}", false)
                 continue
             }
             if (s.drift > 25) { Log.i("YMUC", "automix: candidate ${"%.2f".format(c.score)} rejected, beats drift ${"%.0f".format(s.drift)} ms"); continue }
             val r = c.rate * (1 + s.slope)
             if (abs(ln(r)) > ln(1 + MAX_STRETCH)) continue
             c.rate = r; c.nextStart += s.offset * r
-            best = c.score; chosen = c
-            syncNote = "beats confirmed (peak ${"%.1f".format(s.z)}σ): offset ${"%.0f".format(s.offset)} ms, drift ${"%.0f".format(s.drift)} ms fixed"
-            break
+            ok += Ok(c, c.score, "beats confirmed (peak ${"%.1f".format(s.z)}σ): offset ${"%.0f".format(s.offset)} ms, drift ${"%.0f".format(s.drift)} ms fixed", true)
         }
-        val c = chosen ?: return fallback(if (cands[0].score < CONFIDENCE_MIN) "low score" else "beats do not meet", cands[0].score)
+        if (ok.isEmpty()) return fallback(if (cands[0].score < CONFIDENCE_MIN) "low score" else "beats do not meet", cands[0].score)
+        // As Apple's planner: beatmatched plans first (beats confirmed), if there are any; a draw only among plans
+        // scored well enough (below 0.75 the best one is taken); and the draw goes over the plans laid out by their
+        // shape (longest first, then the latest swap), not by their scores, so that the two apps, whose scores differ
+        // a little, still draw the same shape for the same pair (as on iOS).
+        val sure = ok.any { it.sure }
+        val preferred = ok.filter { it.sure == sure }
+        val top = preferred.maxOf { it.score }
+        var pool = preferred.filter { it.score >= top - 0.06 }
+        val drawn = top >= 0.75 && pool.size > 1
+        pool = if (drawn) pool.sortedWith(compareByDescending<Ok> { it.c.lead }.thenBy { it.c.shift }.thenByDescending { it.c.swap }.thenByDescending { if (it.c.hardMid) 0 else 1 })
+               else pool.sortedByDescending { it.score }
+        val weights = pool.map { kotlin.math.exp((it.score - top) / 0.03) }
+        var u = if (drawn) seed(current, next, "pick") * weights.sum() else 0.0; var k = 0
+        while (k < pool.size - 1 && u >= weights[k]) { u -= weights[k]; k++ }
+        val c = pool[k].c; val best = pool[k].score; val syncNote = pool[k].note
+        val duck = duckWindow(c.start, c.end) { c.nextStart + (it - c.start) * c.rate }
+        val flavor = when (cls) { GenreClass.DANCE -> Flavor.DANCE; GenreClass.HIPHOP -> Flavor.HIPHOP; else -> Flavor.POP }
         val overlapS = (c.end - c.start) / 1000
         Log.i("YMUC", "automix plan: $current→$next BLEND mix ${c.start.toLong()}-${c.end.toLong()} overlap ${"%.1f".format(overlapS)} s " +
-            "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier) " +
+            "(${"%.0f".format((c.end - c.start) / bar)} bars, lead ${c.lead}) swap ${c.swap.toLong()} (phrase ${o.onPhrase(c.swap)}, ${c.shift} earlier; ${c.where}) " +
             "mids ${if (c.hardMid) "cut on a beat" else "crossfade"} next from ${c.nextStart.toLong()} ratio ${"%.3f".format(c.rate)} " +
-            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)}: ${c.parts}; $syncNote")
+            "trim in ${"%.1f".format(trimIn)} out ${"%.1f".format(trimOut)} dB score ${"%.2f".format(best)} (${if (drawn) "drawn" else "best"} ${k + 1} of ${pool.size}${if (sure) "" else ", none beatmatched"}): ${c.parts}; $syncNote; $fitNote; $genreNote; " +
+            "$meterNote; style ${flavor.log}, echo ${echo(beat).toLong()} ms, voice duck ${duckNote(duck)}$skipNote")
         return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, c.start.toLong(), c.swap.toLong(), c.end.toLong(), c.nextStart.toLong(),
-            c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut)
+            c.start.toLong(), c.rate.toFloat(), beat, true, Style.BLEND, (1 / c.rate).toFloat(), c.midFrom.toLong(), c.midTo.toLong(), trimIn, trimOut,
+            flavor = flavor, echoMs = echo(beat), duckFrom = duck?.first?.toLong() ?: 0, duckTo = duck?.second?.toLong() ?: 0)
     }
 
     /** Levels to make the next track as loud as this one: Yandex's loudness (r128), else the measured one, which only
@@ -461,6 +681,38 @@ class Mixer(
         if (d >= 0.006f || (fine && d > 0.0005f)) { p.playbackParameters = PlaybackParameters(speed); speedSets++ }
     }
 
+    /** The gate on this deck's level at [pos]: open, or cut by its depth, in eighths over the second-last bar and in
+     *  sixteenths over the last, counted from two bars before the cut. */
+    private fun gateLevel(pl: Plan, pos: Long): Float {
+        val bar = 4 * pl.beatMs
+        val g = (pos - (pl.swap - 2 * bar)) / (2 * bar)
+        if (g < 0 || pos >= pl.swap) return 1f
+        val step = if (g < 0.5) pl.beatMs / 2 else pl.beatMs / 4
+        val ph = ((pos - (pl.swap - 2 * bar)) % step) / step
+        val depth = 0.5 + 0.5 * minOf(1.0, g * 1.5)
+        return if (ph < 0.5) 1f else (1 - depth).toFloat()
+    }
+
+    /** Sets the gate's level on each of its edges (the 40 ms tick is too coarse for sixteenths): from the position,
+     *  so it never drifts; until the cut. */
+    private val gateStep = object : Runnable {
+        override fun run() {
+            val pl = plan ?: return
+            if (!mixing || pl.style != Style.DJ || pl.fx != Fx.GATE) return
+            val pos = a.player.currentPosition
+            if (pos >= pl.swap || !a.player.isPlaying) return
+            a.player.volume = gateLevel(pl, pos)
+            val bar = 4 * pl.beatMs
+            val from = pl.swap - 2 * bar
+            val wait = if (pos < from) from - pos else {
+                val step = if (pos < pl.swap - bar) pl.beatMs / 2 else pl.beatMs / 4
+                val half = step / 2
+                half - ((pos - from) % half)
+            }
+            handler.postDelayed(this, wait.toLong().coerceIn(4, 500))
+        }
+    }
+
     private fun mixStep() {
         val pl = plan ?: return abort("no plan")
         val out = a.player; val inn = b.player
@@ -474,8 +726,14 @@ class Mixer(
         val o = a.fx; val i = b.fx
         when (pl.style) {
             Style.FADE -> {
-                out.volume = cos(k * PI.toFloat() / 2)
+                out.volume = Math.pow(cos(k * PI / 2), pl.fadeShape.toDouble()).toFloat()
                 inn.volume = sin(k * PI.toFloat() / 2)
+                if (pl.flavor == Flavor.FILTERED) {
+                    // This track thins out from the bottom (30 → 240 Hz); the next one's bass comes in over the middle.
+                    o.highPassHz = 30f * Math.pow(8.0, k.toDouble()).toFloat()
+                    i.low = up((k - 0.35f) / 0.4f)
+                }
+                o.mid = pl.duck(pos)
             }
             Style.BLEND -> {
                 // An isolator blend over the whole overlap: the next track's highs come in first (and this one's go),
@@ -484,7 +742,7 @@ class Mixer(
                 val hx = (pos - pl.start) / (0.3f * len)
                 val mx = (pos - pl.midFrom).toFloat() / (pl.midTo - pl.midFrom).coerceAtLeast(1)
                 i.high = up(hx); o.high = down(hx)
-                i.mid = up(mx); o.mid = down(mx)
+                i.mid = up(mx); o.mid = down(mx) * pl.duck(pos)
                 i.low = if (swapped) 1f else 0f; o.low = if (swapped) 0f else 1f
                 inn.volume = if (pos >= pl.inAt) 1f else 0f
                 out.volume = if (!swapped) 1f else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
@@ -492,21 +750,48 @@ class Mixer(
                 o.trimDb = pl.trimOut * ((pos - pl.start) / (16 * pl.beatMs).toFloat()).coerceIn(0f, 1f)
                 // The build: over the 2 bars before the swap a filter takes this track's bass and body away, then thins
                 // it further while it fades.
-                val build = ((pos - (pl.swap - 8 * pl.beatMs)) / (8 * pl.beatMs)).toFloat()
+                // Rap builds over a bar only.
+                val lead = if (pl.flavor == Flavor.HIPHOP) 4 * pl.beatMs else 8 * pl.beatMs
+                val build = ((pos - (pl.swap - lead)) / lead).toFloat()
                 val after = ((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f)
                 o.highPassHz = when { build <= 0f -> 0f; !swapped -> 40f * Math.pow(10.0, build.toDouble()).toFloat(); else -> 400f * Math.pow(3.0, after.toDouble()).toFloat() }
+                // On the swap an echo is thrown on what is left of this track (rap more, pop a little), dying with it.
+                if (swapped && (pl.flavor == Flavor.HIPHOP || pl.flavor == Flavor.POP)) {
+                    o.echoMs = pl.echoMs.toFloat(); o.echoSend = (if (pl.flavor == Flavor.HIPHOP) 0.35f else 0.2f) * (1 - after)
+                } else o.echoSend = 0f
             }
             Style.DJ -> {
-                // This track: the filter sweeps up over its last 4 bars, an echo of a beat takes the last one; on the
-                // cut its sound stops and the echo rings out as it fades. The next track comes in on the cut, whole.
+                // This track: the filter sweeps up over its last 4 bars and its effect takes the end; on the cut its
+                // sound stops (an echo rings out as it fades). The next track comes in on the cut, whole. Same as iOS.
                 val f = ((pos - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
                 var e = pl.beatMs; while (e > 1200) e /= 2; while (e < 300) e *= 2
                 o.echoMs = e.toFloat()
+                val bar = 4 * pl.beatMs
                 val last = ((f - 0.75f) / 0.25f).coerceIn(0f, 1f)
-                if (!swapped) { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
+                o.repeatMs = 0f; o.tapeStop = 0f; o.gateMs = 0f; o.gateDepth = 0f; o.echoSend = 0f; o.dry = 1f
+                if (!swapped) when (pl.fx) {
+                    Fx.ECHO -> { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
+                    Fx.REPEATER -> {
+                        // A roll over the last bar: the last beat loops, then a half, a quarter and an eighth of it.
+                        o.highPassHz = 40f * Math.pow(15.0, f.toDouble()).toFloat()
+                        val q = Math.floor((pos - (pl.swap - bar)) / pl.beatMs + 1e-6).toInt()
+                        if (q >= 0) o.repeatMs = (pl.beatMs / Math.pow(2.0, minOf(3, q).toDouble())).toFloat()
+                        if (q >= 3) o.echoSend = 0.35f
+                    }
+                    Fx.TAPE_STOP -> {
+                        // The tape slows to a stop over the last two beats; the filter only thins it a little before.
+                        o.highPassHz = 40f * Math.pow(4.0, f.toDouble()).toFloat()
+                        o.tapeStop = ((pos - (pl.swap - 2 * pl.beatMs)) / (2 * pl.beatMs)).toFloat().coerceIn(0f, 1f)
+                    }
+                    // Over the last two bars a gate in eighths, then sixteenths, cuts deeper and deeper: on this deck's
+                    // level, timed to what is heard (the filter runs ahead of it by the audio buffer), see [gateStep].
+                    Fx.GATE -> o.highPassHz = 40f * Math.pow(20.0, f.toDouble()).toFloat()
+                }
                 else { o.highPassHz = 1200f; o.echoSend = 0f; o.dry = 0f }
                 inn.volume = if (swapped) 1f else 0f
-                out.volume = if (!swapped) 1f else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
+                out.volume = if (!swapped) (if (pl.fx == Fx.GATE) gateLevel(pl, pos) else 1f)
+                    else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
+                if (pl.fx == Fx.GATE && !swapped && pos >= pl.swap - 2 * bar - 200) { handler.removeCallbacks(gateStep); handler.post(gateStep) }
             }
         }
         // The tempo glides to the next track's, both decks together; the next track's beats are held on this one's.
@@ -528,7 +813,7 @@ class Mixer(
         app.track(pl.next)?.let { t ->
             publish(Mix(pl.kind, t, Mix.Phase.MIXING, pl.start, pl.end, pl.nextStart, pl.nextEnd,
                 k, if (pos >= pl.inAt) inn.currentPosition else pl.nextStart, inn.duration.takeIf { it != C.TIME_UNSET } ?: t.durationMs,
-                swapMs = pl.swap, swapped = swapped, label = pl.style.label, ramping = pl.outSpeed != 1f && !swapped))
+                swapMs = pl.swap, swapped = swapped, label = pl.label, ramping = pl.outSpeed != 1f && pos < pl.end))
         }
         if (k >= 1f) handOver()
     }
@@ -536,6 +821,7 @@ class Mixer(
     /** The mix is over: the spare deck, already playing the next track, becomes the session's player. */
     private fun handOver() {
         val old = a; val new = b
+        handler.removeCallbacks(gateStep)
         mixing = false; armed = false
         val pl = plan
         plan = null
@@ -612,6 +898,7 @@ class Mixer(
 
     private fun abort(why: String) {
         Log.i("YMUC", "mix: stopped ($why)")
+        handler.removeCallbacks(gateStep)
         mixing = false
         a.player.playbackParameters = PlaybackParameters.DEFAULT
         a.player.volume = 1f; a.fx.restAll(); trimAt = 0

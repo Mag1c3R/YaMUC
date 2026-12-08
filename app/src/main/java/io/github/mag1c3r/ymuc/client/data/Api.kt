@@ -100,6 +100,17 @@ class Api(private val auth: Auth) {
     suspend fun artistTracks(id: String, page: Int = 0, size: Int = 50): List<Track> =
         get("artists/$id/tracks?page=$page&page-size=$size").getJSONObject("result").optJSONArray("tracks").objects().mapNotNull { parseTrack(it) }
 
+    /** Artists Yandex counts as alike, the closest first. */
+    suspend fun similarArtists(id: String): List<Artist> =
+        get("artists/$id/similar").optJSONObject("result")?.optJSONArray("similarArtists").objects().mapNotNull { parseArtist(it) }
+
+    /** Several artists at once, in the order of [ids]. */
+    suspend fun artists(ids: List<String>): List<Artist> {
+        if (ids.isEmpty()) return emptyList()
+        val byId = get("artists?artist-ids=${ids.joinToString(",")}").optJSONArray("result").objects().mapNotNull { parseArtist(it) }.associateBy { it.id }
+        return ids.mapNotNull { byId[it] }
+    }
+
     /** The artist's own releases, newest first. */
     suspend fun artistReleases(id: String, size: Int = 4): List<Album> =
         get("artists/$id/direct-albums?page=0&page-size=$size&sort-by=year").getJSONObject("result").optJSONArray("albums").objects().mapNotNull { parseAlbum(it) }
@@ -267,6 +278,7 @@ class Api(private val auth: Auth) {
                 lufs = r128?.optDouble("i")?.takeIf { !it.isNaN() },
                 peakDb = r128?.optDouble("tp")?.takeIf { !it.isNaN() },
                 fadeOutS = o.optJSONObject("fade")?.optDouble("outStart")?.takeIf { !it.isNaN() && it > 0 },
+                genre = album?.optString("genre")?.ifEmpty { null },
             )
         }
 
