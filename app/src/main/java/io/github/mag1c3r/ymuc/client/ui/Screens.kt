@@ -163,12 +163,13 @@ private fun SearchResults(r: SearchResult, nav: NavController) {
 // ---- Альбом, артист, плейлист -------------------------------------------------------------------
 @Composable
 fun PlayButtons(tracks: List<Track>) {
+    val view = androidx.compose.ui.platform.LocalView.current
     Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Button(onClick = { app.player.play(tracks, tracks.indexOfFirst { it.playable }.coerceAtLeast(0)) }, enabled = tracks.any { it.playable },
+        Button(onClick = { Haptics.play(view); app.player.play(tracks, tracks.indexOfFirst { it.playable }.coerceAtLeast(0)) }, enabled = tracks.any { it.playable },
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black)) {
             Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("Слушать")
         }
-        OutlinedButton(onClick = { val s = tracks.filter { it.playable }.shuffled(); app.player.play(s, 0) }, enabled = tracks.any { it.playable }) {
+        OutlinedButton(onClick = { Haptics.play(view); val s = tracks.filter { it.playable }.shuffled(); app.player.play(s, 0) }, enabled = tracks.any { it.playable }) {
             Icon(PlayerIcons.Shuffle, null, tint = Accent)
         }
         val saved by app.downloads.tracks.collectAsState()

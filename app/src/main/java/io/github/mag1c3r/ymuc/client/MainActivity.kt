@@ -228,7 +228,9 @@ private fun Root(onCheckUpdates: () -> Unit, onUpdate: () -> Unit) {
                     // with settings open inside one tab, switching tabs was confusing. Back returns.
                     val showTabs = route !in SETTINGS_ROUTES
                     val current = tabs.indexOfFirst { t -> entry?.destination?.hierarchy?.any { it.route == t.route } == true }
+                    val view = androidx.compose.ui.platform.LocalView.current
                     fun select(i: Int) {
+                        io.github.mag1c3r.ymuc.client.ui.Haptics.tap(view)
                         folded = false
                         nav.navigate(tabs[i].route) {
                             popUpTo(nav.graph.findStartDestination().id) { saveState = true }

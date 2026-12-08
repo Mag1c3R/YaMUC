@@ -106,11 +106,12 @@ private fun SyncedLyrics(lyrics: Lyrics) {
                 val color by animateColorAsState(if (state == 0) Color.White else Color.White.copy(alpha = if (state < 0) 0.42f else 0.3f), tween(320), label = "lyric-color")
                 val scale by animateFloatAsState(if (state == 0) 1f else 0.9f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessLow), label = "lyric-scale")
                 val interaction = remember { MutableInteractionSource() }
+                val view = androidx.compose.ui.platform.LocalView.current
                 Text(line.text.ifEmpty { "♪" }, color = color, fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.fillMaxWidth()
                         .graphicsLayer { scaleX = scale; scaleY = scale; transformOrigin = TransformOrigin(0f, 0.5f) }
                         .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
-                        .clickable(interaction, null) { app.player.seek(line.timeMs) }
+                        .clickable(interaction, null) { Haptics.tap(view); app.player.seek(line.timeMs) }
                         .padding(vertical = 8.dp))
             }
         }

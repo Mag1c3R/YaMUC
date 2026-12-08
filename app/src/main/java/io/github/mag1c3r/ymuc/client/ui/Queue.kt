@@ -142,7 +142,8 @@ fun QueueSheet(onClose: () -> Unit) {
 @Composable
 private fun QueueRow(e: QueueEntry, current: Boolean, playing: Boolean, draggable: Boolean, onPlay: () -> Unit, onRemove: (() -> Unit)?, handle: Modifier) {
     val t = e.track
-    Row(Modifier.fillMaxWidth().clickable(enabled = !current, onClick = onPlay).padding(start = 20.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+    val view = androidx.compose.ui.platform.LocalView.current
+    Row(Modifier.fillMaxWidth().clickable(enabled = !current) { Haptics.tap(view); onPlay() }.padding(start = 20.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         androidx.compose.foundation.layout.Box(contentAlignment = Alignment.Center) {
             Cover(t.coverUri, 46.dp, radius = 8.dp)

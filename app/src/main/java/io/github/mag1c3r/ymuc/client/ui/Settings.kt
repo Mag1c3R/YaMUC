@@ -146,7 +146,9 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
             text = {
                 Column {
                     Quality.entries.forEach { q ->
+                        val view = androidx.compose.ui.platform.LocalView.current
                         Row(Modifier.fillMaxWidth().clickable {
+                            Haptics.select(view)
                             if (which == "stream") app.quality.setStream(q) else app.quality.setDownload(q)
                             qualityDialog = null
                         }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -172,7 +174,8 @@ fun SettingsScreen(nav: NavController, onCheckUpdates: () -> Unit) {
         text = {
             Column {
                 io.github.mag1c3r.ymuc.client.player.Transition.entries.forEach { t ->
-                    Row(Modifier.fillMaxWidth().clickable { app.transitions.setMode(t); transitionDialog = false }.padding(vertical = 8.dp),
+                    val view = androidx.compose.ui.platform.LocalView.current
+                    Row(Modifier.fillMaxWidth().clickable { Haptics.select(view); app.transitions.setMode(t); transitionDialog = false }.padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected = t == app.transitions.mode.value, onClick = null, colors = RadioButtonDefaults.colors(selectedColor = Accent))
                         Spacer(Modifier.width(12.dp))

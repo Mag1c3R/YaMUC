@@ -1,5 +1,6 @@
 package io.github.mag1c3r.ymuc.client.ui
 
+import kotlinx.coroutines.flow.drop
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -121,6 +122,7 @@ private fun label(s: WaveSettings): String = listOfNotNull(
 @Composable
 fun WaveScreen(nav: androidx.navigation.NavController) {
     val app = App.instance
+    val view = androidx.compose.ui.platform.LocalView.current
     val wave = app.player.wave
     val active by wave.active.collectAsState()
     val starting by app.player.waveStarting.collectAsState()
@@ -150,7 +152,7 @@ fun WaveScreen(nav: androidx.navigation.NavController) {
         Box(Modifier.fillMaxWidth().height(470.dp + topInset).clipToBounds()) {
             WaveBlobs(playing, Modifier.fillMaxSize().background(Color(0xFF1A1405)))
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.5f to Color.Transparent, 1f to Color(0xFF0E0E0E))))
-            IconButton(onClick = { nav.navigate("settings") }, modifier = Modifier.align(Alignment.TopEnd).padding(top = topInset + 8.dp, end = 4.dp)) {
+            IconButton(onClick = { Haptics.tap(view); nav.navigate("settings") }, modifier = Modifier.align(Alignment.TopEnd).padding(top = topInset + 8.dp, end = 4.dp)) {
                 Icon(Icons.Filled.Settings, "Настройки", tint = Color.White)
             }
             Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -171,7 +173,7 @@ fun WaveScreen(nav: androidx.navigation.NavController) {
                 Box(Modifier.size(78.dp), contentAlignment = Alignment.Center) {
                 Box(Modifier.size(78.dp).graphicsLayer { val b = 1f + 0.035f * beat; scaleX = scale * b; scaleY = scale * b }.pressScale(interaction, 0.9f)
                     .shadow(if (playing) 24.dp else 10.dp, CircleShape, spotColor = Accent, ambientColor = Accent).clip(CircleShape).background(Accent)
-                    .clickable(interaction, null) { when { active -> app.player.toggle(); account != null -> app.player.playWave(); else -> nav.navigate("login") } },
+                    .clickable(interaction, null) { Haptics.play(view); when { active -> app.player.toggle(); account != null -> app.player.playWave(); else -> nav.navigate("login") } },
                     contentAlignment = Alignment.Center) {
                     if (starting) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(32.dp))
                     else AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.4f) + fadeOut()) }, label = "wave-icon") { p ->
@@ -193,7 +195,7 @@ fun WaveScreen(nav: androidx.navigation.NavController) {
                 Group("Настроение", MOOD, settings.mood) { update(settings.copy(mood = it)) }
                 Group("Язык", LANGUAGE, settings.language) { update(settings.copy(language = it)) }
                 Spacer(Modifier.height(18.dp))
-                Row(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xFF1F1F1F)).clickable { wave.setMixBase(!mix); changed() }
+                Row(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xFF1F1F1F)).clickable { Haptics.tap(view); wave.setMixBase(!mix); changed() }
                     .padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Без цензуры", fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -247,16 +249,21 @@ private fun Group(title: String, options: List<Pair<String, String>>, selected: 
     Spacer(Modifier.height(6.dp))
     val index = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
     val pager = androidx.compose.foundation.pager.rememberPagerState(initialPage = index) { options.size }
-    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val view = androidx.compose.ui.platform.LocalView.current
     val scope = rememberCoroutineScope()
     val choose by androidx.compose.runtime.rememberUpdatedState(onSelect)
     val chosen by androidx.compose.runtime.rememberUpdatedState(selected)
     // The settings came from Yandex (or changed elsewhere): the row follows.
     LaunchedEffect(index) { if (!pager.isScrollInProgress && pager.settledPage != index) pager.animateScrollToPage(index) }
+    // A tick for every option that passes the middle while the row moves (a swipe or a tap on a neighbour), as on
+    // iOS; the option it stops on is chosen.
+    LaunchedEffect(pager) {
+        androidx.compose.runtime.snapshotFlow { pager.currentPage }.drop(1).collect { Haptics.select(view) }
+    }
     LaunchedEffect(pager) {
         androidx.compose.runtime.snapshotFlow { pager.settledPage }.collect { page ->
             val id = options[page].first
-            if (id != chosen) { haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove); choose(id) }
+            if (id != chosen) choose(id)
         }
     }
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {

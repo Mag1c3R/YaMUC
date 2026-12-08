@@ -209,13 +209,14 @@ private fun rememberCoverTint(uri: String?, slow: Boolean = false): Color {
 
 /** An icon button that shrinks a little under the finger and springs back. */
 @Composable
-private fun PressButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, size: Dp = 48.dp, content: @Composable () -> Unit) {
+private fun PressButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, size: Dp = 48.dp, strong: Boolean = false, content: @Composable () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
+    val view = androidx.compose.ui.platform.LocalView.current
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.82f else 1f, Bouncy, label = "press")
     Box(
         modifier.size(size).graphicsLayer { scaleX = scale; scaleY = scale; alpha = if (enabled) 1f else 0.35f }
-            .clip(CircleShape).clickable(interaction, ripple(bounded = false), enabled = enabled, onClick = onClick),
+            .clip(CircleShape).clickable(interaction, ripple(bounded = false), enabled = enabled) { if (strong) Haptics.play(view) else Haptics.tap(view); onClick() },
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -310,7 +311,7 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
                 if (!compact) LikeButton(track, iconSize = 22.dp)
                 Box(contentAlignment = Alignment.Center) {
                     if (rememberSlowBuffering(now.buffering)) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(36.dp))
-                    PressButton(onClick = { app.player.toggle() }) { PlayPauseIcon(now.playing, Color.White, 28.dp) }
+                    PressButton(onClick = { app.player.toggle() }, strong = true) { PlayPauseIcon(now.playing, Color.White, 28.dp) }
                 }
                 if (!compact) PressButton(onClick = { app.player.next() }, enabled = now.hasNext) { Icon(PlayerIcons.Forward, "Следующий", tint = Color.White, modifier = Modifier.size(26.dp)) }
             }
@@ -345,6 +346,7 @@ fun FullPlayer(
     /** Where the big cover is, in the player's own coordinates (null while the lyrics stand in for it). */
     onCoverFrame: (androidx.compose.ui.geometry.Rect?) -> Unit = {},
 ) {
+    val view = androidx.compose.ui.platform.LocalView.current
     val app = App.instance
     val now by app.player.state.collectAsState()
     val downloads by app.downloads.tracks.collectAsState()
@@ -495,7 +497,7 @@ fun FullPlayer(
                                 if (t.inBase) { UncensoredMark(); Spacer(Modifier.width(6.dp)) }
                                 Text(t.artistLine, color = Color.White.copy(alpha = 0.6f), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.clickable(enabled = t.artists.firstOrNull()?.id?.isNotEmpty() == true) {
-                                        onClose(); nav.navigate("artist/${t.artists.first().id}")
+                                        Haptics.tap(view); onClose(); nav.navigate("artist/${t.artists.first().id}")
                                     })
                             }
                         }
@@ -680,9 +682,10 @@ private fun PillBox(label: String, active: Boolean, modifier: Modifier, onClick:
     // Just the icon, as asked: no caption, no plate. Turned on, it is yellow.
     val fg by animateColorAsState(if (active) Accent else Color.White, tween(220), label = "pill-fg")
     val interaction = remember { MutableInteractionSource() }
+    val view = androidx.compose.ui.platform.LocalView.current
     Box(
         modifier.height(44.dp).pressScale(interaction, 0.88f)
-            .clickable(interaction, ripple(bounded = false, radius = 24.dp), onClick = onClick)
+            .clickable(interaction, ripple(bounded = false, radius = 24.dp)) { Haptics.tap(view); onClick() }
             .semantics { contentDescription = label; role = Role.Button },
         contentAlignment = Alignment.Center,
     ) { Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { icon(fg) } }
@@ -744,13 +747,14 @@ private fun PlayButton(playing: Boolean, buffering: Boolean, beat: () -> Float =
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.88f else 1f, Bouncy, label = "play-press")
+    val view = androidx.compose.ui.platform.LocalView.current
     // A fixed size: the spinner appears around the button without moving anything.
     Box(Modifier.size(86.dp), contentAlignment = Alignment.Center) {
         if (rememberSlowBuffering(buffering)) CircularProgressIndicator(color = Accent, strokeWidth = 3.dp, modifier = Modifier.size(84.dp))
         Box(
             // It pulses a little on each beat, together with the cover.
             Modifier.size(72.dp).graphicsLayer { val b = 1f + 0.03f * beat(); scaleX = scale * b; scaleY = scale * b }
-                .clip(CircleShape).background(Accent).clickable(interaction, ripple(color = Color.Black), onClick = onClick),
+                .clip(CircleShape).background(Accent).clickable(interaction, ripple(color = Color.Black)) { Haptics.play(view); onClick() },
             contentAlignment = Alignment.Center,
         ) { PlayPauseIcon(playing, Color.Black, 40.dp) }
     }
@@ -762,6 +766,7 @@ private val MixGold = Color(0xFFFF9F0A)
 /** «Далее»: what plays next and how the transition into it is going. */
 @Composable
 private fun UpNextCard(mix: io.github.mag1c3r.ymuc.client.player.Mix, position: Long, onClick: () -> Unit) {
+    val view = androidx.compose.ui.platform.LocalView.current
     val status = when (mix.phase) {
         io.github.mag1c3r.ymuc.client.player.Mix.Phase.PREPARING -> "Далее · YaMUC готовит переход"
         io.github.mag1c3r.ymuc.client.player.Mix.Phase.READY -> {
@@ -774,7 +779,7 @@ private fun UpNextCard(mix: io.github.mag1c3r.ymuc.client.player.Mix, position: 
     val progress by animateFloatAsState(if (mix.phase == io.github.mag1c3r.ymuc.client.player.Mix.Phase.MIXING) mix.progress else 0f, tween(120), label = "mix-line")
     Box(
         Modifier.padding(top = 4.dp, bottom = 8.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
-            .background(Color.White.copy(alpha = 0.08f)).clickable(onClick = onClick)
+            .background(Color.White.copy(alpha = 0.08f)).clickable { Haptics.tap(view); onClick() }
             .drawBehind {
                 if (progress > 0f) {
                     val h = 2.dp.toPx()

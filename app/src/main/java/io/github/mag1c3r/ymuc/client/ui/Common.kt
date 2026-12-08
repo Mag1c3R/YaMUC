@@ -100,6 +100,16 @@ private val loadCache = java.util.concurrent.ConcurrentHashMap<String, Any>()
  * Runs [block] for the given keys; the returned function loads again (after an error). With [cache], what was
  * loaded before shows at once (no spinner when coming back to a tab) and is refreshed quietly behind it.
  */
+/**
+ * A short buzz under a finger, the same three as on iOS: a light one for the player's buttons, a firmer one for play
+ * and pause, a tick when a choice is made. It follows the phone's own touch-vibration setting.
+ */
+object Haptics {
+    fun tap(v: android.view.View) { v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP) }
+    fun play(v: android.view.View) { v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY) }
+    fun select(v: android.view.View) { v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP) }
+}
+
 @Composable
 fun <T> rememberLoad(vararg keys: Any?, cache: String? = null, block: suspend () -> T): Pair<Load<T>, () -> Unit> {
     var attempt by remember { mutableIntStateOf(0) }
