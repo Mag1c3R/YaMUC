@@ -115,9 +115,9 @@ private class EffectCache {
             // The bend never folds the picture over: the shift grows slower than the distance to the rim (2·depth/band
             // under 1), else the rim shows creases, the edges seen on the small round buttons; and gently, so an edge of what
             // lies behind, squeezed at the rim, does not turn into a sharp line.
-            val band = minOf(22 * density, size.minDimension / 2)
+            val band = minOf(18 * density, size.minDimension / 2)
             setFloatUniform("band", band)
-            setFloatUniform("depth", minOf(14 * density, 0.3f * band))
+            setFloatUniform("depth", minOf(14 * density, 0.38f * band))
         }
         return RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), vivid)
     }
@@ -151,7 +151,8 @@ half4 main(float2 coord) {
     half4 g = content.eval(coord + disp);
     half r = content.eval(coord + disp * 1.12).r;
     half b = content.eval(coord + disp * 0.88).b;
-    half3 rgb = half3(r, g.g, b) + half3(k * 0.07);
+    // The light on the rim only at its very edge: spread over the whole band it made the glass look frosted.
+    half3 rgb = half3(r, g.g, b) + half3(k * k * 0.08);
     return half4(rgb, g.a);
 }
 """
