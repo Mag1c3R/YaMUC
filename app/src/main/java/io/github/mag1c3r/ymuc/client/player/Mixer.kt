@@ -31,7 +31,12 @@ import kotlin.math.sqrt
 
 /** A player with its own DJ controls (bass, filter, echo). */
 @OptIn(UnstableApi::class)
-class Deck(val player: ExoPlayer, val fx: BassFilter)
+class Deck(val player: ExoPlayer, val fx: BassFilter) {
+    /** How much sound the audio output holds, ms: the filter works that far ahead of what is heard. */
+    @Volatile var bufferMs = 0L
+    /** The filter's last flush as last seen: its frame count and the deck's position then (for measuring the lead). */
+    var flushSeen = -1; var baseFrames = 0L; var basePos = 0L
+}
 
 /**
  * Crossfade and automix. Two decks: [a] is the session's player, the one everyone sees. Before the end of a
@@ -241,6 +246,10 @@ class Mixer(
     private var trimFrom = 0f
     private var trimAt = 0L
     private var holdUntil = 0L
+    /** How far ahead of what is heard each deck's filter works in this mix, ms (the audio output's buffer, ~3 s): the
+     *  effects are set for the moment their sound will be heard, not for the moment heard now. */
+    private var leadOut = 0L
+    private var leadIn = 0L
 
     private val listener = object : Player.Listener {
         override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
@@ -288,7 +297,24 @@ class Mixer(
         return i to p.getMediaItemAt(i).mediaId
     }
 
+    /** Notes each deck's flush (a seek), so its filter's lead can be measured from it. */
+    private fun watchFlush(d: Deck) {
+        if (d.fx.flushes != d.flushSeen) { d.flushSeen = d.fx.flushes; d.baseFrames = d.fx.framesDone; d.basePos = d.player.currentPosition }
+    }
+
+    /** The filter's lead measured since its last flush, ms. */
+    private fun measuredLead(d: Deck): Long =
+        (d.fx.framesDone - d.baseFrames) * 1000L / d.fx.sampleRate.coerceAtLeast(1) + d.basePos - d.player.currentPosition
+
+    /** How far ahead of what is heard the deck's filter works, ms: measured, when that is believable, else the
+     *  output's buffer (which the player keeps full). */
+    private fun lead(d: Deck): Long {
+        val m = measuredLead(d)
+        return if (d.bufferMs > 0 && m in 0..(d.bufferMs + 500)) m else d.bufferMs
+    }
+
     private fun step() {
+        watchFlush(a); watchFlush(b)
         if (!mixing) guard()
         val p = a.player
         // After an automix that changed the tempo, the track eases back to its own speed.
@@ -327,7 +353,9 @@ class Mixer(
         if (!armed && pos >= pl.start - 20_000) arm(pl)
         ownTempo()
         publish(Mix(mode, nextTrack, Mix.Phase.READY, pl.start, pl.end, pl.nextStart, pl.nextEnd, swapMs = pl.swap, label = pl.style.label))
-        if (armed && p.isPlaying && pos >= pl.start && b.player.playbackState == Player.STATE_READY) startMix(pl)
+        // The mix starts when the filter gets to its start (the sound of that comes out a buffer later); the levels,
+        // the next track's start and the tempo follow what is heard.
+        if (armed && p.isPlaying && pos + lead(a) >= pl.start && b.player.playbackState == Player.STATE_READY) startMix(pl)
     }
 
     /** This track back at its own tempo (a mix that was getting ready was called off). */
@@ -459,8 +487,11 @@ class Mixer(
             Log.i("YMUC", "automix plan: $current→$next DJ cut ${x.toLong()} (filter from ${(x - 4 * bar).toLong()}, ${fx.log} out to ${end.toLong()}) " +
                 "phrase ${o.onPhrase(x)}, try $shift, voice at cut ${if (o.voiceKnown) "${o.voiced(x - 600) || o.voiced(x + 300)}" else "unknown"}; next from ${nextStart.toLong()} " +
                 "(${if (drop) "its drop" else "first downbeat"}), trim in ${"%.1f".format(trimIn)} dB; $genreNote — $why${best?.let { " (best blend ${"%.2f".format(it)})" } ?: ""}")
-            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, (x - 4 * bar).toLong(), x.toLong(), end.toLong(), nextStart.toLong(),
-                x.toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn, fx = fx)
+            // The next track is started a second before the cut, silent, so it is already sounding on the cut: started
+            // on the cut, it came in a moment late, after a gap.
+            val pre = minOf(1000.0, nextStart)
+            return Plan(current, next, nextIndex, Transition.AUTOMIX, duration, (x - 4 * bar).toLong(), x.toLong(), end.toLong(), (nextStart - pre).toLong(),
+                (x - pre).toLong(), 1f, o.beatMs, false, Style.DJ, trimIn = trimIn, fx = fx)
         }
         if (cls == GenreClass.ACOUSTIC) return fade("${cls.log} music is not beatmatched")
         if (out == null || inn == null) return fallback("not analysed")
@@ -818,7 +849,8 @@ class Mixer(
     private fun startMix(pl: Plan) {
         mixing = true
         lockFix = 1f; lockAt = 0L; speedSets = 0
-        Log.i("YMUC", "mix: start ${pl.kind} at ${a.player.currentPosition}")
+        leadOut = lead(a); leadIn = lead(b)
+        Log.i("YMUC", "mix: start ${pl.kind} at ${a.player.currentPosition} (plan ${pl.start}), filters ahead $leadOut/$leadIn ms (buffers ${a.bufferMs}/${b.bufferMs})")
     }
 
     private fun setSpeed(p: Player, speed: Float, fine: Boolean) {
@@ -869,66 +901,71 @@ class Mixer(
         val k = ((pos - pl.start).toFloat() / pl.length).coerceIn(0f, 1f)
         val swapped = pos >= pl.swap
         val o = a.fx; val i = b.fx
+        // Where each filter is: the effects are set for that moment of the track. The levels go by what is heard.
+        // The next track's buffer fills up once it plays (it holds less while waiting), so its lead is taken as it is.
+        if (inn.isPlaying) leadIn = lead(b)
+        val po = pos + leadOut; val pi = pos + leadIn
+        val ko = ((po - pl.start).toFloat() / pl.length).coerceIn(0f, 1f); val ki = ((pi - pl.start).toFloat() / pl.length).coerceIn(0f, 1f)
         when (pl.style) {
             Style.FADE -> {
                 out.volume = Math.pow(cos(k * PI / 2), pl.fadeShape.toDouble()).toFloat()
                 inn.volume = sin(k * PI.toFloat() / 2)
                 if (pl.flavor == Flavor.FILTERED) {
                     // This track thins out from the bottom (30 → 240 Hz); the next one's bass comes in over the middle.
-                    o.highPassHz = 30f * Math.pow(8.0, k.toDouble()).toFloat()
-                    i.low = up((k - 0.35f) / 0.4f)
+                    o.highPassHz = 30f * Math.pow(8.0, ko.toDouble()).toFloat()
+                    i.low = up((ki - 0.35f) / 0.4f)
                 }
-                o.mid = pl.duck(pos)
+                o.mid = pl.duck(po)
             }
             Style.BLEND -> {
                 // An isolator blend over the whole overlap: the next track's highs come in first (and this one's go),
                 // then the mids, and on the swap the basses change places; then what is left of this track fades.
                 val len = (pl.end - pl.start).coerceAtLeast(1).toFloat()
-                val hx = (pos - pl.start) / (0.3f * len)
-                val mx = (pos - pl.midFrom).toFloat() / (pl.midTo - pl.midFrom).coerceAtLeast(1)
-                i.high = up(hx); o.high = down(hx)
-                i.mid = up(mx); o.mid = down(mx) * pl.duck(pos)
-                i.low = if (swapped) 1f else 0f; o.low = if (swapped) 0f else 1f
+                fun hx(p: Long) = (p - pl.start) / (0.3f * len)
+                fun mx(p: Long) = (p - pl.midFrom).toFloat() / (pl.midTo - pl.midFrom).coerceAtLeast(1)
+                i.high = up(hx(pi)); o.high = down(hx(po))
+                i.mid = up(mx(pi)); o.mid = down(mx(po)) * pl.duck(po)
+                i.low = if (pi >= pl.swap) 1f else 0f; o.low = if (po >= pl.swap) 0f else 1f
                 inn.volume = if (pos >= pl.inAt) 1f else 0f
                 out.volume = if (!swapped) 1f else cos(((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f) * PI.toFloat() / 2)
                 // This track is turned down over the first bars when the next one could not be turned up enough.
-                o.trimDb = pl.trimOut * ((pos - pl.start) / (16 * pl.beatMs).toFloat()).coerceIn(0f, 1f)
+                o.trimDb = pl.trimOut * ((po - pl.start) / (16 * pl.beatMs).toFloat()).coerceIn(0f, 1f)
                 // The build: over the 2 bars before the swap a filter takes this track's bass and body away, then thins
                 // it further while it fades.
                 // Rap builds over a bar only.
                 val lead = if (pl.flavor == Flavor.HIPHOP) 4 * pl.beatMs else 8 * pl.beatMs
-                val build = ((pos - (pl.swap - lead)) / lead).toFloat()
-                val after = ((pos - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f)
-                o.highPassHz = when { build <= 0f -> 0f; !swapped -> 40f * Math.pow(10.0, build.toDouble()).toFloat(); else -> 400f * Math.pow(3.0, after.toDouble()).toFloat() }
+                val build = ((po - (pl.swap - lead)) / lead).toFloat()
+                val after = ((po - pl.swap).toFloat() / (pl.end - pl.swap).coerceAtLeast(1)).coerceIn(0f, 1f)
+                o.highPassHz = when { build <= 0f -> 0f; po < pl.swap -> 40f * Math.pow(10.0, build.toDouble()).toFloat(); else -> 400f * Math.pow(3.0, after.toDouble()).toFloat() }
                 // On the swap an echo is thrown on what is left of this track (rap more, pop a little), dying with it.
-                if (swapped && (pl.flavor == Flavor.HIPHOP || pl.flavor == Flavor.POP)) {
+                if (po >= pl.swap && (pl.flavor == Flavor.HIPHOP || pl.flavor == Flavor.POP)) {
                     o.echoMs = pl.echoMs.toFloat(); o.echoSend = (if (pl.flavor == Flavor.HIPHOP) 0.35f else 0.2f) * (1 - after)
                 } else o.echoSend = 0f
             }
             Style.DJ -> {
                 // This track: the filter sweeps up over its last 4 bars and its effect takes the end; on the cut its
                 // sound stops (an echo rings out as it fades). The next track comes in on the cut, whole. Same as iOS.
-                val f = ((pos - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
+                val f = ((po - pl.start).toFloat() / (pl.swap - pl.start).coerceAtLeast(1)).coerceIn(0f, 1f)
                 var e = pl.beatMs; while (e > 1200) e /= 2; while (e < 300) e *= 2
                 o.echoMs = e.toFloat()
                 val bar = 4 * pl.beatMs
                 val last = ((f - 0.75f) / 0.25f).coerceIn(0f, 1f)
                 o.repeatMs = 0f; o.tapeStop = 0f; o.gateMs = 0f; o.gateDepth = 0f; o.echoSend = 0f; o.dry = 1f
-                if (!swapped) when (pl.fx) {
+                if (po < pl.swap) when (pl.fx) {
                     Fx.ECHO -> { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
                     Fx.REPEATER -> {
                         // A loop on the last bar only: the half bar just played (two beats) plays twice up to the cut.
                         // A half bar over 1.2 s (under 100 BPM) loops a beat instead. One slice, no speeding up. Same
                         // as iOS.
                         o.highPassHz = 40f * Math.pow(15.0, f.toDouble()).toFloat()
-                        val q = Math.floor((pos - (pl.swap - bar)) / pl.beatMs + 1e-6).toInt()
+                        val q = Math.floor((po - (pl.swap - bar)) / pl.beatMs + 1e-6).toInt()
                         if (q >= 0) o.repeatMs = (if (2.0 * pl.beatMs <= 1200) 2.0 * pl.beatMs else pl.beatMs.toDouble()).toFloat()
                         if (q >= 3) o.echoSend = 0.35f
                     }
                     Fx.TAPE_STOP -> {
                         // The tape slows to a stop over the last two beats; the filter only thins it a little before.
                         o.highPassHz = 40f * Math.pow(4.0, f.toDouble()).toFloat()
-                        o.tapeStop = ((pos - (pl.swap - 2 * pl.beatMs)) / (2 * pl.beatMs)).toFloat().coerceIn(0f, 1f)
+                        o.tapeStop = ((po - (pl.swap - 2 * pl.beatMs)) / (2 * pl.beatMs)).toFloat().coerceIn(0f, 1f)
                     }
                     // Over the last two bars a gate in eighths, then sixteenths, cuts deeper and deeper: on this deck's
                     // level, timed to what is heard (the filter runs ahead of it by the audio buffer), see [gateStep].

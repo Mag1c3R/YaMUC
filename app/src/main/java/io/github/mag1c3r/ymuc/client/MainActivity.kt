@@ -426,8 +426,10 @@ private fun GlassTabs(backdrop: Backdrop, selected: Int, onSelect: (Int) -> Unit
                     refract.setFloatUniform("center", r.center.x, r.center.y)
                     refract.setFloatUniform("halfSize", r.width / 2, r.height / 2)
                     refract.setFloatUniform("lift", l)
-                    refract.setFloatUniform("band", minOf(px(14f), r.height / 2))
-                    refract.setFloatUniform("depth", px(9f))
+                    // As the glass: the shift grows slower than the distance to the rim, so the lens never creases.
+                    val band = minOf(px(18f), r.height / 2)
+                    refract.setFloatUniform("band", band)
+                    refract.setFloatUniform("depth", minOf(px(9f), 0.38f * band))
                     refract.setFloatUniform("zoom", 1.22f)
                     android.graphics.RenderEffect.createRuntimeShaderEffect(refract, "content").asComposeRenderEffect()
                 } else null

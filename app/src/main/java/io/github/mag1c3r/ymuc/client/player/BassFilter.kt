@@ -53,6 +53,11 @@ class BassFilter : BaseAudioProcessor() {
     @Volatile var outLevel = 0f; private set
     /** When sound last went through, ms of [android.os.SystemClock.elapsedRealtime]. */
     @Volatile var heardAt = 0L; private set
+    /** Frames that have gone through (the filter works ahead of what is heard, by the audio output's buffer), how many
+     *  times it was flushed (a seek), and its sample rate. */
+    @Volatile var framesDone = 0L; private set
+    @Volatile var flushes = 0; private set
+    @Volatile var sampleRate = 44100; private set
 
     private var rate = 44100
     private var channels = 2
@@ -80,7 +85,7 @@ class BassFilter : BaseAudioProcessor() {
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT && inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT)
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
-        rate = inputAudioFormat.sampleRate; channels = inputAudioFormat.channelCount.coerceIn(1, 8)
+        rate = inputAudioFormat.sampleRate; sampleRate = rate; channels = inputAudioFormat.channelCount.coerceIn(1, 8)
         float = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         lp1.lowPass(200f, rate); lp2.lowPass(200f, rate); hp1.highPass(2500f, rate); hp2.highPass(2500f, rate)
         hp.highPass(curHp, rate)
@@ -213,11 +218,13 @@ class BassFilter : BaseAudioProcessor() {
             done += block
         }
         heardAt = android.os.SystemClock.elapsedRealtime()
+        framesDone += frames
         inputBuffer.position(inputBuffer.limit())
         out.flip()
     }
 
     override fun onFlush() {
+        flushes++
         lp1.clear(); lp2.clear(); hp1.clear(); hp2.clear(); hp.clear(); echo.fill(0f); echoEnergy = 0f
         cap.fill(0f); repLen = 0; repMix = 0f; tapeOn = false; gateGain.fill(1f)
     }

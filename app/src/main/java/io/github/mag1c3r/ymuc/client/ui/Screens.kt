@@ -164,17 +164,43 @@ private fun SearchResults(r: SearchResult, nav: NavController) {
 @Composable
 fun PlayButtons(tracks: List<Track>) {
     val view = androidx.compose.ui.platform.LocalView.current
-    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Button(onClick = { Haptics.play(view); app.player.play(tracks, tracks.indexOfFirst { it.playable }.coerceAtLeast(0)) }, enabled = tracks.any { it.playable },
-            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black)) {
-            Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("Слушать")
+    val saved by app.downloads.tracks.collectAsState()
+    val canDownload = tracks.any { t -> t.playable && saved.none { it.id == t.id } }
+    // «Скачать» with its label when it fits in the row, else a round button with the icon only (large fonts).
+    androidx.compose.ui.layout.SubcomposeLayout(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) { c ->
+        val gap = 10.dp.roundToPx()
+        val free = androidx.compose.ui.unit.Constraints(maxWidth = c.maxWidth)
+        val play = subcompose("play") {
+            Button(onClick = { Haptics.play(view); app.player.play(tracks, tracks.indexOfFirst { it.playable }.coerceAtLeast(0)) }, enabled = tracks.any { it.playable },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black)) {
+                Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("Слушать", maxLines = 1, softWrap = false)
+            }
+        }.first().measure(free)
+        val shuffle = subcompose("shuffle") {
+            OutlinedButton(onClick = { Haptics.play(view); val s = tracks.filter { it.playable }.shuffled(); app.player.play(s, 0) }, enabled = tracks.any { it.playable }) {
+                Icon(PlayerIcons.Shuffle, null, tint = Accent)
+            }
+        }.first().measure(free)
+        val left = c.maxWidth - play.width - shuffle.width - 2 * gap
+        val download = if (!canDownload) null else {
+            val onClick = { app.downloads.downloadAll(tracks) }
+            val wide = subcompose("download-wide") {
+                OutlinedButton(onClick = onClick) {
+                    Icon(Icons.Filled.Download, null, tint = Accent); Spacer(Modifier.width(4.dp)); Text("Скачать", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }.first()
+            if (wide.maxIntrinsicWidth(play.height) <= left) wide.measure(free)
+            else subcompose("download-round") {
+                OutlinedButton(onClick = onClick, shape = androidx.compose.foundation.shape.CircleShape, contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier.size(play.height.toDp())) {
+                    Icon(Icons.Filled.Download, "Скачать", tint = Accent)
+                }
+            }.first().measure(androidx.compose.ui.unit.Constraints())
         }
-        OutlinedButton(onClick = { Haptics.play(view); val s = tracks.filter { it.playable }.shuffled(); app.player.play(s, 0) }, enabled = tracks.any { it.playable }) {
-            Icon(PlayerIcons.Shuffle, null, tint = Accent)
-        }
-        val saved by app.downloads.tracks.collectAsState()
-        if (tracks.any { t -> t.playable && saved.none { it.id == t.id } }) OutlinedButton(onClick = { app.downloads.downloadAll(tracks) }, enabled = tracks.any { it.playable }) {
-            Icon(Icons.Filled.Download, null, tint = Accent); Spacer(Modifier.width(4.dp)); Text("Скачать", color = Color.White)
+        val h = maxOf(play.height, shuffle.height, download?.height ?: 0)
+        layout(c.maxWidth, h) {
+            var x = 0
+            for (p in listOfNotNull(play, shuffle, download)) { p.placeRelative(x, (h - p.height) / 2); x += p.width + gap }
         }
     }
 }

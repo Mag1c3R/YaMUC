@@ -112,8 +112,12 @@ private class EffectCache {
             setFloatUniform("size", size.width, size.height)
             setFloatUniform("offset", margin, margin)
             setFloatUniform("radius", radius)
-            setFloatUniform("band", minOf(16 * density, size.minDimension / 2))
-            setFloatUniform("depth", 14 * density)
+            // The bend never folds the picture over: the shift grows slower than the distance to the rim (2·depth/band
+            // under 1), else the rim shows creases, the edges seen on the small round buttons; and gently, so an edge of what
+            // lies behind, squeezed at the rim, does not turn into a sharp line.
+            val band = minOf(22 * density, size.minDimension / 2)
+            setFloatUniform("band", band)
+            setFloatUniform("depth", minOf(14 * density, 0.3f * band))
         }
         return RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), vivid)
     }
@@ -140,7 +144,7 @@ half4 main(float2 coord) {
     float d = sdf(p);
     if (d > 0.0) return content.eval(coord);
     float t = clamp(1.0 + d / band, 0.0, 1.0);
-    float k = t * t * t;
+    float k = t * t;
     float2 n = float2(sdf(p + float2(1.0, 0.0)) - sdf(p - float2(1.0, 0.0)), sdf(p + float2(0.0, 1.0)) - sdf(p - float2(0.0, 1.0)));
     n = n / max(length(n), 0.0001);
     float2 disp = n * k * depth;

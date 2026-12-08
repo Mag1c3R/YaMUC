@@ -300,10 +300,16 @@ fun MiniPlayer(onOpen: () -> Unit, modifier: Modifier = Modifier, onBounds: (and
                                 modifier = Modifier.onGloballyPositioned { if (t.id == track.id) onCoverBounds(it.boundsInRoot()) }
                                     .graphicsLayer { alpha = if (hideCover) 0f else 1f })
                             Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(t.fullTitle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, color = Color.White)
-                                // Light enough to read on the glass, whatever scrolls under it.
-                                Text(t.artistLine, color = Color(0xFFD0D0D0), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                            // The capsule's height is fixed: with large system fonts the two lines grow at most by a fifth and
+                            // sit tight, so the artist line is not cut off at the bottom.
+                            val d = androidx.compose.ui.platform.LocalDensity.current
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(d.density, d.fontScale.coerceAtMost(1.2f))) {
+                                Column {
+                                    Text(t.fullTitle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 18.sp, color = Color.White)
+                                    // Light enough to read on the glass, whatever scrolls under it.
+                                    Text(t.artistLine, color = Color(0xFFD0D0D0), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, lineHeight = 16.sp)
+                                }
                             }
                         }
                     }

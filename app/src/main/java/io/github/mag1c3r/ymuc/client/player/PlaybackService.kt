@@ -12,6 +12,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -52,7 +53,20 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
-        return Deck(player, bass)
+        val deck = Deck(player, bass)
+        // A gap in the sound (the audio output ran dry, or its track was made again) goes to the log.
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioUnderrun(t: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+                Log.w("YMUC", "audio: ran dry (buffer ${bufferSizeMs} ms, ${elapsedSinceLastFeedMs} ms since fed) at ${t.currentPlaybackPositionMs}")
+            }
+            override fun onAudioTrackInitialized(t: AnalyticsListener.EventTime, c: AudioSink.AudioTrackConfig) {
+                val frame = androidx.media3.common.util.Util.getPcmFrameSize(c.encoding, Integer.bitCount(c.channelConfig).coerceAtLeast(1))
+                deck.bufferMs = if (frame > 0 && c.sampleRate > 0) c.bufferSize * 1000L / (frame.toLong() * c.sampleRate) else 0L
+                Log.i("YMUC", "audio: track made (${c.sampleRate} Hz, ${c.bufferSize} bytes = ${deck.bufferMs} ms) at ${t.currentPlaybackPositionMs}")
+            }
+            override fun onAudioSinkError(t: AnalyticsListener.EventTime, e: Exception) { Log.w("YMUC", "audio: sink error $e") }
+        })
+        return deck
     }
 
     override fun onCreate() {
