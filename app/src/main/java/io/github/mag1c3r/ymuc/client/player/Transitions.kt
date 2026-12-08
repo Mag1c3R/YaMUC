@@ -24,6 +24,10 @@ class Transitions(context: Context) {
 
     /** The track the mixer handed playback to last: that change was a track finishing, not a skip. */
     @Volatile var handedTo: String? = null
+
+    /** A seek during a mix (the mixer sets it): the mix is called off and the track shown goes to the place, ms.
+     *  `next`: the screen shows the next track (after the swap). Main thread. */
+    var seekInMix: ((ms: Long, next: Boolean) -> Unit)? = null
 }
 
 data class Mix(

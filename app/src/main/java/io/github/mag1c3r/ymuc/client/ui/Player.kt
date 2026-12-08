@@ -526,8 +526,16 @@ fun FullPlayer(
                     badge = badge,
                     elapsed = formatDuration(if (seeking) (seekValue * duration).toLong() else position).ifEmpty { "0:00" },
                     total = formatDuration(duration),
-                    onChange = { if (!mixing) { seeking = true; seekValue = it } },
-                    onDone = { if (seeking) app.player.seek((seekValue * duration).toLong()); seeking = false },
+                    onChange = { seeking = true; seekValue = it },
+                    // During a mix a seek calls it off: in the track the screen shows (the next one after the swap).
+                    onDone = {
+                        if (seeking) {
+                            val ms = (seekValue * duration).toLong()
+                            val inMix = app.transitions.seekInMix
+                            if (mixing && inMix != null) inMix(ms, nextShown != null) else app.player.seek(ms)
+                        }
+                        seeking = false
+                    },
                 )
                 Spacer(Modifier.height(12.dp))
 

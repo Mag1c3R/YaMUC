@@ -117,7 +117,7 @@ private class EffectCache {
             // lies behind, squeezed at the rim, does not turn into a sharp line.
             val band = minOf(18 * density, size.minDimension / 2)
             setFloatUniform("band", band)
-            setFloatUniform("depth", minOf(14 * density, 0.38f * band))
+            setFloatUniform("depth", minOf(14 * density, 0.25f * band))
         }
         return RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(lens, "content"), vivid)
     }
@@ -149,8 +149,8 @@ half4 main(float2 coord) {
     n = n / max(length(n), 0.0001);
     float2 disp = n * k * depth;
     half4 g = content.eval(coord + disp);
-    half r = content.eval(coord + disp * 1.12).r;
-    half b = content.eval(coord + disp * 0.88).b;
+    half r = content.eval(coord + disp * 1.05).r;
+    half b = content.eval(coord + disp * 0.95).b;
     // The light on the rim only at its very edge: spread over the whole band it made the glass look frosted.
     half3 rgb = half3(r, g.g, b) + half3(k * k * 0.08);
     return half4(rgb, g.a);

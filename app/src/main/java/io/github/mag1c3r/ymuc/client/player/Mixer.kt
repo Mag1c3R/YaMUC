@@ -282,9 +282,25 @@ class Mixer(
         a.player.addListener(listener)
         b.player.addListener(spareListener)
         handler.post(tick)
+        app.transitions.seekInMix = ::seekInMix
+    }
+
+    /** A seek during a mix calls it off. Before the swap the playing track goes there (the seek itself stops the mix);
+     *  after it, the next track, which is already playing, takes over at once, at its own tempo and level, and goes
+     *  there. */
+    private fun seekInMix(ms: Long, next: Boolean) {
+        if (mixing && next) {
+            Log.i("YMUC", "mix: stopped (seek in the next track to $ms)")
+            handOver()
+            rampAt = 0; a.player.playbackParameters = PlaybackParameters.DEFAULT
+            trimAt = 0; a.fx.trimDb = 0f
+            holdUntil = 0; publish(null)
+        }
+        a.player.seekTo(ms)
     }
 
     fun release() {
+        app.transitions.seekInMix = null
         handler.removeCallbacks(tick)
         scope.cancel()
         app.transitions.mix.value = null
