@@ -917,12 +917,12 @@ class Mixer(
                 if (!swapped) when (pl.fx) {
                     Fx.ECHO -> { o.highPassHz = 40f * Math.pow(30.0, f.toDouble()).toFloat(); o.echoSend = 0.5f * last; o.dry = 1f - 0.2f * last }
                     Fx.REPEATER -> {
-                        // A roll over the last bar: the last beat loops for two beats, then its second half (eighths)
-                        // for the last two. It never goes faster: shorter slices stutter. A half under 180 ms (over
-                        // 166 BPM) stays a whole beat. Same as iOS.
+                        // A loop on the last bar only: the half bar just played (two beats) plays twice up to the cut.
+                        // A half bar over 1.2 s (under 100 BPM) loops a beat instead. One slice, no speeding up. Same
+                        // as iOS.
                         o.highPassHz = 40f * Math.pow(15.0, f.toDouble()).toFloat()
                         val q = Math.floor((pos - (pl.swap - bar)) / pl.beatMs + 1e-6).toInt()
-                        if (q >= 0) o.repeatMs = (if (q >= 2 && pl.beatMs / 2.0 >= 180) pl.beatMs / 2.0 else pl.beatMs.toDouble()).toFloat()
+                        if (q >= 0) o.repeatMs = (if (2.0 * pl.beatMs <= 1200) 2.0 * pl.beatMs else pl.beatMs.toDouble()).toFloat()
                         if (q >= 3) o.echoSend = 0.35f
                     }
                     Fx.TAPE_STOP -> {

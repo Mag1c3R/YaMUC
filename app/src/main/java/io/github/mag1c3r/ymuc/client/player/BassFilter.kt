@@ -67,7 +67,7 @@ class BassFilter : BaseAudioProcessor() {
     private var echo = FloatArray(0)
     private var echoAt = 0
     private var echoEnergy = 0f
-    /** The DJ effects' memory: the last 2 seconds of the track as it leaves the filter (frames × channels), the slice a
+    /** The DJ effects' memory: the last 4 seconds of the track as it leaves the filter (frames × channels), the slice a
      *  beat repeat loops (where it starts, its length, how far it has played), where a tape stop reads (it falls behind
      *  as the tape slows) and how far the gate has walked and how open it is, per channel. Same as the iOS app's. */
     private var cap = FloatArray(0)
@@ -85,7 +85,7 @@ class BassFilter : BaseAudioProcessor() {
         lp1.lowPass(200f, rate); lp2.lowPass(200f, rate); hp1.highPass(2500f, rate); hp2.highPass(2500f, rate)
         hp.highPass(curHp, rate)
         echo = FloatArray((rate * 1.6).toInt() * channels); echoAt = 0
-        cap = FloatArray(rate * 2 * channels); capAt = 0; repLen = 0; repMix = 0f; tapeOn = false; gateLen = 0; gateGain.fill(1f)
+        cap = FloatArray(rate * 4 * channels); capAt = 0; repLen = 0; repMix = 0f; tapeOn = false; gateLen = 0; gateGain.fill(1f)
         return inputAudioFormat
     }
 
