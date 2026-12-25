@@ -4,17 +4,18 @@
 
 <p>
   <img src="docs/wave.png" width="250" alt="Вкладка «Моя волна»: стиль «Поток» и настройки волны">
-  <img src="docs/player.png" width="250" alt="Плеер в волне: «Не нравится», «Нравится», «Волна по треку»">
-  <img src="docs/lyrics.png" width="250" alt="Текст песни в такт музыке, без звёздочек">
+  <img src="docs/player.png" width="250" alt="Плеер: перемешивание, повтор, текст, очередь, «Волна по треку»">
+  <img src="docs/lyrics.png" width="250" alt="Текст песни бежит по словам, с произношением и переводом">
 </p>
 <p>
-  <img src="docs/queue.png" width="250" alt="Очередь: перетаскивание, трек из базы с пометкой UNC">
-  <img src="docs/home.png" width="250" alt="Главная: «Мне нравится», новинки ваших артистов">
+  <img src="docs/home.png" width="250" alt="Главная: «Мне нравится», «Лента новинок», новинки ваших артистов">
+  <img src="docs/feed.png" width="250" alt="«Лента новинок»: новые релизы один за другим">
   <img src="docs/search.png" width="250" alt="Поиск: треки из базы с пометкой UNC">
 </p>
 <p>
   <img src="docs/album.png" width="250" alt="Альбом: «Слушать», «Перемешать», «Скачать»">
-  <img src="docs/settings.png" width="250" alt="Настройки: антицензура, база, качество звука">
+  <img src="docs/queue.png" width="250" alt="Очередь: порядок меняется перетаскиванием">
+  <img src="docs/settings.png" width="250" alt="Настройки плеера и волны: автомикс, видеообложки, «Без мата»">
 </p>
 
 ## Что умеет
